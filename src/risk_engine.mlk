@@ -1,0 +1,357 @@
+//! `src.risk_engine` — UC-3 Deterministic Zero-Heap Pre-Trade Financial Risk Circuit Breaker (`checkedMul`/`checkedAdd`, design-by-contract, and lock-free SPSC stream).
+module src.risk_engine
+
+import std.core.env.{envString}
+import std.core.str.{strLen, strEq}
+import std.crypto.{sha256Hex, hmacSha256Hex}
+import std.fmt.text.{jsonGetStr, jsonGetI64}
+import std.id.{muidNewTyped}
+import std.sync.{ringOpen, ringPush, ringPop, ringClose}
+import std.time.clock.{monotonicNs}
+import mulk.web.{webScittReceipt}
+import src.lib.{appendJsonEscaped, appendUniqueIndexKey}
+import src.agent.{dbGetValue, dbSetValue, initAgentState}
+
+/// Deterministic zero-heap output of a pre-trade order risk check.
+record RiskVerdict {
+    /// `true` when all order bounds, notional caps, concentration limits, and price bands pass.
+    approved: bool
+    /// Deterministic reject reason (`0=APPROVED`, `1=INVALID_ORDER_PARAMS`, `2=ARITHMETIC_OVERFLOW`, `3=FAT_FINGER_PRICE_BAND`, `4=NOTIONAL_CAP_EXCEEDED`, `5=CONCENTRATION_LIMIT_EXCEEDED`, `6=KILL_SWITCH_ACTIVE`).
+    rejectCode: i64
+    /// Computed order notional (`qty * limitPriceCents`) in cents (`0` on overflow/invalid).
+    notionalCents: i64
+    /// Absolute deviation from reference mark price in basis points (`100` bps = `1.00%`).
+    deviationBps: i64
+    /// Projected cumulative position notional after order execution (`existingPosCents + notionalCents`).
+    projectedPositionCents: i64
+}
+
+/// Converts numeric `RiskVerdict.rejectCode` into canonical status label (`memory: noHeap`, `allow: []`).
+func riskRejectLabel(code: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    if code == 0 {
+        return "APPROVED"
+    }
+    if code == 1 {
+        return "INVALID_ORDER_PARAMS"
+    }
+    if code == 2 {
+        return "ARITHMETIC_OVERFLOW"
+    }
+    if code == 3 {
+        return "FAT_FINGER_PRICE_BAND"
+    }
+    if code == 4 {
+        return "NOTIONAL_CAP_EXCEEDED"
+    }
+    if code == 5 {
+        return "CONCENTRATION_LIMIT_EXCEEDED"
+    }
+    return "KILL_SWITCH_ACTIVE"
+}
+
+/// Evaluates pre-trade financial risk controls cleanly in `memory: noHeap`, `allow: []` with overflow-proof arithmetic.
+func evaluatePreTradeRisk(qty: i64, limitPriceCents: i64, markPriceCents: i64, existingPosCents: i64, maxOrderNotionalCents: i64, maxPositionNotionalCents: i64, maxBandBps: i64, killSwitchActive: bool) -> RiskVerdict
+    memory: noHeap
+    allow: []
+    ensures: (result.approved && result.rejectCode == 0) || (!result.approved && result.rejectCode > 0)
+{
+    if killSwitchActive {
+        var posSafe = existingPosCents
+        if posSafe < 0 {
+            posSafe = 0
+        }
+        return RiskVerdict { approved: false, rejectCode: 6, notionalCents: 0, deviationBps: 0, projectedPositionCents: posSafe }
+    }
+    if qty <= 0 || limitPriceCents <= 0 || markPriceCents <= 0 || existingPosCents < 0 || maxOrderNotionalCents <= 0 || maxPositionNotionalCents <= 0 || maxBandBps <= 0 {
+        return RiskVerdict { approved: false, rejectCode: 1, notionalCents: 0, deviationBps: 0, projectedPositionCents: 0 }
+    }
+    let notOpt = checkedMul(qty, limitPriceCents)
+    var notional: i64 = -1
+    if let nv = notOpt {
+        notional = nv
+    } else {
+        return RiskVerdict { approved: false, rejectCode: 2, notionalCents: 0, deviationBps: 0, projectedPositionCents: existingPosCents }
+    }
+    let posOpt = checkedAdd(existingPosCents, notional)
+    var projPos: i64 = -1
+    if let pv = posOpt {
+        projPos = pv
+    } else {
+        return RiskVerdict { approved: false, rejectCode: 2, notionalCents: notional, deviationBps: 0, projectedPositionCents: existingPosCents }
+    }
+    var absDiff: i64 = 0
+    if limitPriceCents >= markPriceCents {
+        absDiff = limitPriceCents - markPriceCents
+    } else {
+        absDiff = markPriceCents - limitPriceCents
+    }
+    let diffScaledOpt = checkedMul(absDiff, 10000)
+    var devBps: i64 = 0
+    if let dsv = diffScaledOpt {
+        devBps = dsv / markPriceCents
+    } else {
+        return RiskVerdict { approved: false, rejectCode: 2, notionalCents: notional, deviationBps: 0, projectedPositionCents: projPos }
+    }
+    if devBps > maxBandBps {
+        return RiskVerdict { approved: false, rejectCode: 3, notionalCents: notional, deviationBps: devBps, projectedPositionCents: projPos }
+    }
+    if notional > maxOrderNotionalCents {
+        return RiskVerdict { approved: false, rejectCode: 4, notionalCents: notional, deviationBps: devBps, projectedPositionCents: projPos }
+    }
+    if projPos > maxPositionNotionalCents {
+        return RiskVerdict { approved: false, rejectCode: 5, notionalCents: notional, deviationBps: devBps, projectedPositionCents: projPos }
+    }
+    return RiskVerdict { approved: true, rejectCode: 0, notionalCents: notional, deviationBps: devBps, projectedPositionCents: projPos }
+}
+
+/// Runs `iterations` bounded zero-heap pre-trade evaluations + lock-free SPSC telemetry pushes (`memory: noHeap`, `allow: [clock]`).
+func benchRiskBreakerSpscNs(iterations: i64) -> i64
+    memory: noHeap
+    allow: [clock]
+    requires: iterations >= 1 && iterations <= 1000
+{
+    let ring = ringOpen()
+    if ring <= 0 {
+        return -1
+    }
+    let t0 = monotonicNs()
+    var approvedCount: i64 = 0
+    for i in 0..<1000 {
+        if i < iterations {
+            let v = evaluatePreTradeRisk(25, 10050 + (i % 10), 10000, 500000, 5000000, 25000000, 250, false)
+            let codeEnc = v.rejectCode + 10
+            let _p = ringPush(ring, codeEnc)
+            let popped = ringPop(ring, 0)
+            if v.approved && popped == 10 {
+                approvedCount = approvedCount + 1
+            }
+        }
+    }
+    let dt = monotonicNs() - t0
+    let _cl = ringClose(ring)
+    if approvedCount <= 0 {
+        return -1
+    }
+    return dt
+}
+
+/// Computes a non-reversible HMAC-SHA256 attestation over a risk circuit-breaker verdict (`[E0510]` secret verified).
+///
+/// # Security
+/// Uses `secret auditKey` exclusively for HMAC authentication without leaking key material into audit receipts.
+func signRiskVerdictHmac(secret auditKey: str, payload: str) -> str
+    memory: heap
+    allow: []
+{
+    return hmacSha256Hex(secret auditKey, payload)
+}
+
+/// Evaluates an order pre-trade check in `noHeap`, streams telemetry through the SPSC ring, signs an HMAC+SCITT receipt, and persists `< 420` byte audit JSON.
+func runRiskCheckJson(dbPath: str, symbol: str, side: str, qty: i64, limitPriceCents: i64, markPriceCents: i64, existingPosCents: i64, maxOrderNotionalCents: i64, maxPositionNotionalCents: i64, maxBandBps: i64, killSwitchActive: bool) -> TextBuf
+    memory: heap
+    allow: [fs, env, clock]
+{
+    var sym = Text.new()
+    var sideLabel = Text.new()
+    always {
+        sym.free()
+        sideLabel.free()
+    }
+    if strLen(symbol) > 0 {
+        let _s = sym.add(symbol)
+    } else {
+        let _s = sym.add("BTCUSD")
+    }
+    if strLen(side) > 0 {
+        let _sd = sideLabel.add(side)
+    } else {
+        let _sd = sideLabel.add("BUY")
+    }
+    let t0 = monotonicNs()
+    let v = evaluatePreTradeRisk(qty, limitPriceCents, markPriceCents, existingPosCents, maxOrderNotionalCents, maxPositionNotionalCents, maxBandBps, killSwitchActive)
+    let checkNs = monotonicNs() - t0
+    let ring = ringOpen()
+    var ringPopped: i64 = -1
+    if ring > 0 {
+        let _p = ringPush(ring, v.rejectCode + 100)
+        ringPopped = ringPop(ring, 0)
+        let _cl = ringClose(ring)
+    }
+    let eventId = muidNewTyped("rsk")
+    let label = riskRejectLabel(v.rejectCode)
+    var msg = Text.new()
+    always {
+        msg.free()
+    }
+    let _m1 = msg.add(eventId)
+    let _m2 = msg.add("|")
+    let _m3 = msg.add(sym.asStr())
+    let _m4 = msg.add("|")
+    let _m5 = msg.add(sideLabel.asStr())
+    let _m6 = msg.add("|")
+    let _m7 = msg.add(label)
+    let _m8 = msg.add("|notional=")
+    let _m9 = msg.addInt(v.notionalCents)
+    let sha256 = sha256Hex(msg.asStr())
+    let scitt = webScittReceipt("pretrade_risk", sha256)
+    let secret auditKey: str = envString("OPENROUTER_API_KEY", "mulk-risk-breaker-key")
+    let hmac = signRiskVerdictHmac(secret auditKey, msg.asStr())
+    // Compact < 420-byte SQLite audit record (stays safely below 512-byte sqliteFindVal limit).
+    var row = Text.new()
+    always {
+        row.free()
+    }
+    let _r1 = row.add("{\"id\":\"")
+    let _r2 = appendJsonEscaped(eventId, edit row)
+    let _r3 = row.add("\",\"sym\":\"")
+    let _r4 = appendJsonEscaped(sym.asStr(), edit row)
+    let _r5 = row.add("\",\"side\":\"")
+    let _r6 = appendJsonEscaped(sideLabel.asStr(), edit row)
+    let _r7 = row.add("\",\"approved\":")
+    if v.approved {
+        let _at = row.add("true")
+    } else {
+        let _af = row.add("false")
+    }
+    let _r8 = row.add(",\"reason\":\"")
+    let _r9 = row.add(label)
+    let _r10 = row.add("\",\"notional_cents\":")
+    let _r11 = row.addInt(v.notionalCents)
+    let _r12 = row.add(",\"dev_bps\":")
+    let _r13 = row.addInt(v.deviationBps)
+    let _r14 = row.add("}")
+    let _init = initAgentState(dbPath)
+    var curIdx = dbGetValue(dbPath, "risk_meta", "events_index", "")
+    var nextIdx = appendUniqueIndexKey(curIdx.asStr(), eventId)
+    always {
+        curIdx.free()
+        nextIdx.free()
+    }
+    let _iok = dbSetValue(dbPath, "risk_meta", "events_index", nextIdx.asStr(), 1)
+    let _eok = dbSetValue(dbPath, "risk_events", eventId, row.asStr(), v.rejectCode)
+    var out = Text.new()
+    let _o1 = out.add("{\"ok\":true,\"event_id\":\"")
+    let _o2 = appendJsonEscaped(eventId, edit out)
+    let _o3 = out.add("\",\"symbol\":\"")
+    let _o4 = appendJsonEscaped(sym.asStr(), edit out)
+    let _o5 = out.add("\",\"side\":\"")
+    let _o6 = appendJsonEscaped(sideLabel.asStr(), edit out)
+    let _o7 = out.add("\",\"approved\":")
+    if v.approved {
+        let _ot = out.add("true")
+    } else {
+        let _of = out.add("false")
+    }
+    let _o8 = out.add(",\"reason\":\"")
+    let _o9 = out.add(label)
+    let _o10 = out.add("\",\"reject_code\":")
+    let _o11 = out.addInt(v.rejectCode)
+    let _o12 = out.add(",\"notional_cents\":")
+    let _o13 = out.addInt(v.notionalCents)
+    let _o14 = out.add(",\"deviation_bps\":")
+    let _o15 = out.addInt(v.deviationBps)
+    let _o16 = out.add(",\"projected_position_cents\":")
+    let _o17 = out.addInt(v.projectedPositionCents)
+    let _o18 = out.add(",\"spsc_telemetry_ok\":")
+    if ringPopped == v.rejectCode + 100 {
+        let _st = out.add("true")
+    } else {
+        let _sf = out.add("false")
+    }
+    let _o19 = out.add(",\"noheap_eval_ns\":")
+    let _o20 = out.addInt(checkNs)
+    let _o21 = out.add(",\"sha256\":\"")
+    let _o22 = out.add(sha256)
+    let _o23 = out.add("\",\"verdict_hmac\":\"")
+    let _o24 = out.add(hmac)
+    let _o25 = out.add("\",\"scitt_receipt\":\"")
+    let _o26 = appendJsonEscaped(scitt, edit out)
+    let _o27 = out.add("\"}")
+    return out
+}
+
+/// Runs a 1,000-order `noHeap` + SPSC burst benchmark and formats JSON timing metrics.
+func runRiskBenchmarkJson() -> TextBuf
+    memory: heap
+    allow: [clock]
+{
+    let totalNs = benchRiskBreakerSpscNs(1000)
+    var perOrderNs: i64 = 0
+    if totalNs > 0 {
+        perOrderNs = totalNs / 1000
+    }
+    var out = Text.new()
+    let _1 = out.add("{\"ok\":")
+    if totalNs >= 0 {
+        let _t = out.add("true")
+    } else {
+        let _f = out.add("false")
+    }
+    let _2 = out.add(",\"orders\":1000,\"memory_policy\":\"noHeap\",\"spsc_ring\":true,\"total_ns\":")
+    let _3 = out.addInt(totalNs)
+    let _4 = out.add(",\"ns_per_order\":")
+    let _5 = out.addInt(perOrderNs)
+    let _6 = out.add("}")
+    return out
+}
+
+/// Appends one compact risk audit JSON entry into `out`.
+func appendRiskEventById(dbPath: str, eventId: str, edit count: i64, edit out: TextBuf) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var val = dbGetValue(dbPath, "risk_events", eventId, "")
+    always {
+        val.free()
+    }
+    if strLen(val.asStr()) == 0 {
+        return false
+    }
+    if count > 0 {
+        let _c = out.add(",")
+    }
+    let _v = out.add(val.asStr())
+    count = count + 1
+    return true
+}
+
+/// Lists all persisted pre-trade risk circuit-breaker audit events (`[]` when empty).
+func listRiskEventsJson(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var out = Text.new()
+    var idx = dbGetValue(dbPath, "risk_meta", "events_index", "")
+    let bs = Bytes.new()
+    always {
+        idx.free()
+        bs.free()
+    }
+    let _1 = out.add("[")
+    bs.addStr(idx.asStr())
+    let n = bs.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    var cnt: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var idBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = idBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                let _added = appendRiskEventById(dbPath, idBuf.asStr(), edit cnt, edit out)
+                idBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let _2 = out.add("]")
+    return out
+}

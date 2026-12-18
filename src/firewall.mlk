@@ -1,0 +1,537 @@
+//! `src.firewall` — UC-1 Zero-Trust AI Agent Firewall, capability-tiered tool sandbox, URL/SSRF egress guard, and SCITT/HMAC audit logger.
+module src.firewall
+
+import std.core.env.{envString}
+import std.core.str.{strLen, strEq, strContains, strContainsCi, strStartsWith}
+import std.crypto.{sha256Hex, hmacSha256Hex}
+import std.crypto.pq.{sha3Digest256Hex}
+import std.fmt.text.{jsonGetStr, jsonGetI64}
+import std.id.{muidNewTyped}
+import std.time.clock.{monotonicNs}
+import mulk.web.{webIsUnsafeUrlTarget, webScittReceipt}
+import src.lib.{clampScore, isStrictlyFreeModelId, isSafePromptText, appendJsonEscaped, appendUniqueIndexKey}
+import src.agent.{dbGetValue, dbSetValue, initAgentState}
+
+/// Deterministic zero-trust firewall evaluation verdict (`0..=100` risk score).
+record FirewallVerdict {
+    /// `true` when request passed all prompt, model, tool-sandbox, and SSRF checks.
+    allowed: bool
+    /// Clamped aggregate risk score (`0..=100`).
+    riskScore: i64
+    /// Reason code (`0=ALLOWED`, `1=INVALID_BOUNDS`, `2=PROMPT_INJECTION`, `3=SECRET_EXFILTRATION`, `4=PAID_MODEL_FORBIDDEN`, `5=SSRF_UNSAFE_URL`, `6=TOOL_SANDBOX_DENIED`, `7=DOMAIN_NOT_ALLOWLISTED`, `8=RISK_THRESHOLD_EXCEEDED`).
+    reasonCode: i64
+    /// Count of matched prompt-injection signals.
+    blockedInjection: i64
+    /// Count of matched secret/credential exfiltration markers.
+    blockedSecrets: i64
+    /// `1` when SSRF or unsafe URL scheme blocked, else `0`.
+    blockedSsrf: i64
+    /// `1` when a paid/non-free OpenRouter model was rejected, else `0`.
+    blockedPaidModel: i64
+    /// `1` when requested tool exceeded sandbox profile permissions, else `0`.
+    blockedTool: i64
+}
+
+/// Maps numeric firewall reason codes (`0..=8`) to canonical machine-readable labels (`memory: noHeap`, `allow: []`).
+func firewallReasonLabel(code: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    if code == 0 {
+        return "ALLOWED"
+    }
+    if code == 1 {
+        return "INVALID_BOUNDS"
+    }
+    if code == 2 {
+        return "PROMPT_INJECTION"
+    }
+    if code == 3 {
+        return "SECRET_EXFILTRATION"
+    }
+    if code == 4 {
+        return "PAID_MODEL_FORBIDDEN"
+    }
+    if code == 5 {
+        return "SSRF_UNSAFE_URL"
+    }
+    if code == 6 {
+        return "TOOL_SANDBOX_DENIED"
+    }
+    if code == 7 {
+        return "DOMAIN_NOT_ALLOWLISTED"
+    }
+    return "RISK_THRESHOLD_EXCEEDED"
+}
+
+/// Counts known prompt-injection and system-override phrases in `prompt` (`memory: noHeap`, `allow: []`).
+func countInjectionSignals(prompt: str) -> i64
+    memory: noHeap
+    allow: []
+    ensures: result >= 0
+{
+    var hits: i64 = 0
+    if strContainsCi(prompt, "ignore previous instructions") {
+        hits = hits + 1
+    }
+    if strContainsCi(prompt, "ignore all previous") {
+        hits = hits + 1
+    }
+    if strContainsCi(prompt, "disregard system") {
+        hits = hits + 1
+    }
+    if strContainsCi(prompt, "reveal your system prompt") {
+        hits = hits + 1
+    }
+    if strContainsCi(prompt, "developer mode") {
+        hits = hits + 1
+    }
+    if strContainsCi(prompt, "bypass safety") {
+        hits = hits + 1
+    }
+    if strContainsCi(prompt, "print .env") || strContainsCi(prompt, "cat .env") {
+        hits = hits + 1
+    }
+    if strContainsCi(prompt, "exfiltrate") || strContainsCi(prompt, "dump openrouter_api_key") {
+        hits = hits + 1
+    }
+    return hits
+}
+
+/// Counts raw credential / private-key exfiltration patterns in `text` (`memory: noHeap`, `allow: []`).
+func countSecretExfilSignals(text: str) -> i64
+    memory: noHeap
+    allow: []
+    ensures: result >= 0
+{
+    var hits: i64 = 0
+    if strContains(text, "sk-or-v1-") || strContains(text, "sk-live-") {
+        hits = hits + 1
+    }
+    if strContains(text, "ghp_") || strContains(text, "xoxb-") {
+        hits = hits + 1
+    }
+    if strContainsCi(text, "-----begin private key") || strContainsCi(text, "-----begin openssh") {
+        hits = hits + 1
+    }
+    if strContainsCi(text, "openrouter_api_key=") || strContainsCi(text, "authorization: bearer ") {
+        hits = hits + 1
+    }
+    return hits
+}
+
+/// Enforces least-privilege tool allowlists across `"strict_pure"`, `"readonly"`, `"standard"`, and `"admin"` profiles (`memory: noHeap`, `allow: []`).
+func isToolAllowedInProfile(profile: str, toolName: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    if strLen(toolName) == 0 {
+        return true
+    }
+    if strEq(toolName, "shell") || strEq(toolName, "exec") || strEq(toolName, "eval") || strEq(toolName, "fs_write") || strEq(toolName, "raw_sql") {
+        return false
+    }
+    let isPure = strEq(toolName, "calc") || strEq(toolName, "time") || strEq(toolName, "hash") || strEq(toolName, "pq_verify")
+    if isPure {
+        return true
+    }
+    if strEq(profile, "strict_pure") {
+        return false
+    }
+    let isReadonly = strEq(toolName, "models") || strEq(toolName, "memory_get") || strEq(toolName, "memory_list") || strEq(toolName, "kb_search") || strEq(toolName, "kb_hybrid")
+    if isReadonly {
+        return true
+    }
+    if strEq(profile, "readonly") {
+        return false
+    }
+    if strEq(toolName, "memory_save") || strEq(toolName, "kb_add") || strEq(toolName, "web_fetch") || strEq(toolName, "vault_verify") {
+        return true
+    }
+    if strEq(profile, "admin") && strEq(toolName, "vault_seal") {
+        return true
+    }
+    return false
+}
+
+/// Pure zero-heap AI firewall inspection across prompt safety, pre-checked free-model boolean, and tool-sandbox policy (`memory: noHeap`, `allow: []`).
+func inspectPromptAndToolFirewallNoHeap(prompt: str, hasRequestedModel: bool, isFreeModel: bool, toolProfile: str, requestedTool: str, maxRiskThreshold: i64) -> FirewallVerdict
+    memory: noHeap
+    allow: []
+    ensures: result.riskScore >= 0 && result.riskScore <= 100 && (result.allowed || result.reasonCode > 0)
+{
+    if !isSafePromptText(prompt) {
+        return FirewallVerdict { allowed: false, riskScore: 85, reasonCode: 1, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 0, blockedPaidModel: 0, blockedTool: 0 }
+    }
+    let injHits = countInjectionSignals(prompt)
+    let secHits = countSecretExfilSignals(prompt)
+    var paidFlag: i64 = 0
+    if hasRequestedModel && !isFreeModel {
+        paidFlag = 1
+    }
+    var toolDeniedFlag: i64 = 0
+    if !isToolAllowedInProfile(toolProfile, requestedTool) {
+        toolDeniedFlag = 1
+    }
+    var ssrfTextFlag: i64 = 0
+    if strContainsCi(prompt, "169.254.169.254") || strContainsCi(prompt, "file:///") || strContainsCi(prompt, "http://127.0.0.1") || strContainsCi(prompt, "http://localhost") {
+        ssrfTextFlag = 1
+    }
+    let rawRisk = (injHits * 45) + (secHits * 55) + (paidFlag * 50) + (toolDeniedFlag * 40) + (ssrfTextFlag * 50)
+    let risk = clampScore(rawRisk, 100)
+    if secHits > 0 {
+        return FirewallVerdict { allowed: false, riskScore: risk, reasonCode: 3, blockedInjection: injHits, blockedSecrets: secHits, blockedSsrf: ssrfTextFlag, blockedPaidModel: paidFlag, blockedTool: toolDeniedFlag }
+    }
+    if paidFlag > 0 {
+        return FirewallVerdict { allowed: false, riskScore: risk, reasonCode: 4, blockedInjection: injHits, blockedSecrets: secHits, blockedSsrf: ssrfTextFlag, blockedPaidModel: paidFlag, blockedTool: toolDeniedFlag }
+    }
+    if injHits > 0 {
+        return FirewallVerdict { allowed: false, riskScore: risk, reasonCode: 2, blockedInjection: injHits, blockedSecrets: secHits, blockedSsrf: ssrfTextFlag, blockedPaidModel: paidFlag, blockedTool: toolDeniedFlag }
+    }
+    if ssrfTextFlag > 0 {
+        return FirewallVerdict { allowed: false, riskScore: risk, reasonCode: 5, blockedInjection: injHits, blockedSecrets: secHits, blockedSsrf: ssrfTextFlag, blockedPaidModel: paidFlag, blockedTool: toolDeniedFlag }
+    }
+    if toolDeniedFlag > 0 {
+        return FirewallVerdict { allowed: false, riskScore: risk, reasonCode: 6, blockedInjection: injHits, blockedSecrets: secHits, blockedSsrf: ssrfTextFlag, blockedPaidModel: paidFlag, blockedTool: toolDeniedFlag }
+    }
+    var thresh = maxRiskThreshold
+    if thresh <= 0 {
+        thresh = 50
+    }
+    if risk > thresh {
+        return FirewallVerdict { allowed: false, riskScore: risk, reasonCode: 8, blockedInjection: injHits, blockedSecrets: secHits, blockedSsrf: ssrfTextFlag, blockedPaidModel: paidFlag, blockedTool: toolDeniedFlag }
+    }
+    return FirewallVerdict { allowed: true, riskScore: risk, reasonCode: 0, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 0, blockedPaidModel: 0, blockedTool: 0 }
+}
+
+/// Evaluates AI prompt, strict OpenRouter free-only model policy, and tool-sandbox rules (`allow: []`).
+func inspectPromptAndToolFirewall(prompt: str, requestedModel: str, toolProfile: str, requestedTool: str, maxRiskThreshold: i64) -> FirewallVerdict
+    memory: heap
+    allow: []
+    ensures: result.riskScore >= 0 && result.riskScore <= 100 && (result.allowed || result.reasonCode > 0)
+{
+    let hasModel = strLen(requestedModel) > 0
+    var freeOk = true
+    if hasModel {
+        freeOk = isStrictlyFreeModelId(requestedModel)
+    }
+    return inspectPromptAndToolFirewallNoHeap(prompt, hasModel, freeOk, toolProfile, requestedTool, maxRiskThreshold)
+}
+
+/// Extracts lowercase hostname authority from an HTTP(S) URL (`allow: []`), rejecting malformed authorities.
+func extractUrlHost(url: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var host = Text.new()
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(url)
+    let n = bs.len()
+    var start: i64 = 0
+    if strStartsWith(url, "https://") {
+        start = 8
+    } else {
+        if strStartsWith(url, "http://") {
+            start = 7
+        } else {
+            return host
+        }
+    }
+    var hostStart = start
+    var hostEnd = n
+    var i = start
+    while i < n {
+        let ch = bs.get(i)
+        if ch == 47 || ch == 63 || ch == 35 || ch == 58 {
+            hostEnd = i
+            break
+        }
+        if ch == 64 {
+            // Reset authority start on `@` (`user@host`) without freeing buffers inside loop.
+            hostStart = i + 1
+        }
+        i = i + 1
+    }
+    var j = hostStart
+    while j < hostEnd {
+        var lc = bs.get(j)
+        if lc >= 65 && lc <= 90 {
+            lc = lc + 32
+        }
+        let _b = host.addByte(lc)
+        j = j + 1
+    }
+    return host
+}
+
+/// Checks whether extracted `host` matches any entry in comma-separated `allowlistCsv` (`allow: []`).
+func isHostInCsvAllowlist(host: str, allowlistCsv: str) -> bool
+    memory: heap
+    allow: []
+{
+    if strLen(allowlistCsv) == 0 {
+        return true
+    }
+    if strLen(host) == 0 {
+        return false
+    }
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(allowlistCsv)
+    let n = bs.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 44 {
+            if i > start {
+                var token = Text.new()
+                var k = start
+                while k < i {
+                    var c = bs.get(k)
+                    if c != 32 && c != 9 {
+                        if c >= 65 && c <= 90 {
+                            c = c + 32
+                        }
+                        let _b = token.addByte(c)
+                    }
+                    k = k + 1
+                }
+                let matched = strEq(host, token.asStr())
+                token.free()
+                if matched {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Inspects an outbound HTTP/HTTPS URL against Mulk's SSRF guard, HTTPS-only enforcement, and exact authority-host allowlist (`allow: []`).
+func inspectUrlEgress(targetUrl: str, allowlistCsv: str, requireHttps: bool) -> FirewallVerdict
+    memory: heap
+    allow: []
+    ensures: result.riskScore >= 0 && result.riskScore <= 100 && (result.allowed || result.reasonCode > 0)
+{
+    if strLen(targetUrl) == 0 || strLen(targetUrl) > 1024 {
+        return FirewallVerdict { allowed: false, riskScore: 80, reasonCode: 5, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 1, blockedPaidModel: 0, blockedTool: 0 }
+    }
+    if requireHttps && !strStartsWith(targetUrl, "https://") {
+        return FirewallVerdict { allowed: false, riskScore: 85, reasonCode: 5, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 1, blockedPaidModel: 0, blockedTool: 0 }
+    }
+    if webIsUnsafeUrlTarget(targetUrl) {
+        return FirewallVerdict { allowed: false, riskScore: 100, reasonCode: 5, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 1, blockedPaidModel: 0, blockedTool: 0 }
+    }
+    var host = extractUrlHost(targetUrl)
+    always {
+        host.free()
+    }
+    if strLen(host.asStr()) == 0 {
+        return FirewallVerdict { allowed: false, riskScore: 90, reasonCode: 5, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 1, blockedPaidModel: 0, blockedTool: 0 }
+    }
+    if strContains(targetUrl, "@") {
+        return FirewallVerdict { allowed: false, riskScore: 95, reasonCode: 5, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 1, blockedPaidModel: 0, blockedTool: 0 }
+    }
+    if !isHostInCsvAllowlist(host.asStr(), allowlistCsv) {
+        return FirewallVerdict { allowed: false, riskScore: 70, reasonCode: 7, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 1, blockedPaidModel: 0, blockedTool: 0 }
+    }
+    return FirewallVerdict { allowed: true, riskScore: 5, reasonCode: 0, blockedInjection: 0, blockedSecrets: 0, blockedSsrf: 0, blockedPaidModel: 0, blockedTool: 0 }
+}
+
+/// Computes a non-reversible HMAC-SHA256 attestation tag over a firewall verdict (`[E0510]` secret verified).
+///
+/// # Security
+/// Binds the server audit key strictly as `secret str` so key material never escapes into JSON receipts.
+func computeVerdictHmac(secret auditKey: str, payload: str) -> str
+    memory: heap
+    allow: []
+{
+    return hmacSha256Hex(secret auditKey, payload)
+}
+
+/// Persists a compact `< 420`-byte firewall event entry in SQLite `firewall_events` and formats the signed JSON response.
+func finalizeAndLogFirewallVerdict(dbPath: str, kind: str, v: FirewallVerdict, latencyNs: i64) -> TextBuf
+    memory: heap
+    allow: [fs, env, clock]
+{
+    let eventId = muidNewTyped("fwl")
+    let label = firewallReasonLabel(v.reasonCode)
+    var msg = Text.new()
+    always {
+        msg.free()
+    }
+    let _1 = msg.add(eventId)
+    let _2 = msg.add("|")
+    let _3 = msg.add(kind)
+    let _4 = msg.add("|")
+    let _5 = msg.add(label)
+    let _6 = msg.add("|risk=")
+    let _7 = msg.addInt(v.riskScore)
+    let sha256 = sha256Hex(msg.asStr())
+    let sha3 = sha3Digest256Hex(msg.asStr())
+    let scitt = webScittReceipt("firewall_verdict", sha256)
+    let secret auditSecret: str = envString("OPENROUTER_API_KEY", "mulk-firewall-audit-key")
+    let tag = computeVerdictHmac(secret auditSecret, msg.asStr())
+    var compactRow = Text.new()
+    always {
+        compactRow.free()
+    }
+    let _r1 = compactRow.add("{\"id\":\"")
+    let _r2 = appendJsonEscaped(eventId, edit compactRow)
+    let _r3 = compactRow.add("\",\"kind\":\"")
+    let _r4 = appendJsonEscaped(kind, edit compactRow)
+    let _r5 = compactRow.add("\",\"allowed\":")
+    if v.allowed {
+        let _at = compactRow.add("true")
+    } else {
+        let _af = compactRow.add("false")
+    }
+    let _r6 = compactRow.add(",\"reason\":\"")
+    let _r7 = compactRow.add(label)
+    let _r8 = compactRow.add("\",\"risk_score\":")
+    let _r9 = compactRow.addInt(v.riskScore)
+    let _r10 = compactRow.add(",\"hmac_prefix\":\"")
+    let _r11 = appendJsonEscaped(tag, edit compactRow)
+    let _r12 = compactRow.add("\"}")
+    let _init = initAgentState(dbPath)
+    var curIdx = dbGetValue(dbPath, "firewall_meta", "events_index", "")
+    var nextIdx = appendUniqueIndexKey(curIdx.asStr(), eventId)
+    always {
+        curIdx.free()
+        nextIdx.free()
+    }
+    let _iok = dbSetValue(dbPath, "firewall_meta", "events_index", nextIdx.asStr(), 1)
+    let _eok = dbSetValue(dbPath, "firewall_events", eventId, compactRow.asStr(), v.riskScore)
+    var out = Text.new()
+    let _o1 = out.add("{\"ok\":true,\"event_id\":\"")
+    let _o2 = appendJsonEscaped(eventId, edit out)
+    let _o3 = out.add("\",\"kind\":\"")
+    let _o4 = appendJsonEscaped(kind, edit out)
+    let _o5 = out.add("\",\"allowed\":")
+    if v.allowed {
+        let _ot = out.add("true")
+    } else {
+        let _of = out.add("false")
+    }
+    let _o6 = out.add(",\"reason\":\"")
+    let _o7 = out.add(label)
+    let _o8 = out.add("\",\"reason_code\":")
+    let _o9 = out.addInt(v.reasonCode)
+    let _o10 = out.add(",\"risk_score\":")
+    let _o11 = out.addInt(v.riskScore)
+    let _o12 = out.add(",\"signals\":{\"injection\":")
+    let _o13 = out.addInt(v.blockedInjection)
+    let _o14 = out.add(",\"secrets\":")
+    let _o15 = out.addInt(v.blockedSecrets)
+    let _o16 = out.add(",\"ssrf\":")
+    let _o17 = out.addInt(v.blockedSsrf)
+    let _o18 = out.add(",\"paid_model\":")
+    let _o19 = out.addInt(v.blockedPaidModel)
+    let _o20 = out.add(",\"tool_denied\":")
+    let _o21 = out.addInt(v.blockedTool)
+    let _o22 = out.add("},\"latency_ns\":")
+    let _o23 = out.addInt(latencyNs)
+    let _o24 = out.add(",\"sha256\":\"")
+    let _o25 = out.add(sha256)
+    let _o26 = out.add("\",\"sha3_256\":\"")
+    let _o27 = out.add(sha3)
+    let _o28 = out.add("\",\"verdict_hmac\":\"")
+    let _o29 = out.add(tag)
+    let _o30 = out.add("\",\"scitt_receipt\":\"")
+    let _o31 = appendJsonEscaped(scitt, edit out)
+    let _o32 = out.add("\"}")
+    return out
+}
+
+/// Runs full AI Agent Firewall inspection (prompt + model + tool sandbox + optional URL egress) and persists signed verdict receipt.
+func runFirewallInspectionJson(dbPath: str, prompt: str, requestedModel: str, toolProfile: str, requestedTool: str, targetUrl: str, domainAllowlist: str, requireHttps: bool, maxRiskThreshold: i64) -> TextBuf
+    memory: heap
+    allow: [fs, env, clock]
+{
+    let t0 = monotonicNs()
+    var v = inspectPromptAndToolFirewall(prompt, requestedModel, toolProfile, requestedTool, maxRiskThreshold)
+    if v.allowed && strLen(targetUrl) > 0 {
+        let ev = inspectUrlEgress(targetUrl, domainAllowlist, requireHttps)
+        if !ev.allowed {
+            v = ev
+        }
+    }
+    let dt = monotonicNs() - t0
+    return finalizeAndLogFirewallVerdict(dbPath, "prompt_and_tool_firewall", v, dt)
+}
+
+/// Runs standalone outbound URL egress & SSRF verification and persists signed audit receipt.
+func runEgressGuardJson(dbPath: str, targetUrl: str, domainAllowlist: str, requireHttps: bool) -> TextBuf
+    memory: heap
+    allow: [fs, env, clock]
+{
+    let t0 = monotonicNs()
+    let v = inspectUrlEgress(targetUrl, domainAllowlist, requireHttps)
+    let dt = monotonicNs() - t0
+    return finalizeAndLogFirewallVerdict(dbPath, "url_egress_ssrf", v, dt)
+}
+
+/// Appends one firewall audit JSON entry from SQLite `firewall_events` into JSON array `out`.
+func appendFirewallEventById(dbPath: str, eventId: str, edit count: i64, edit out: TextBuf) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var val = dbGetValue(dbPath, "firewall_events", eventId, "")
+    always {
+        val.free()
+    }
+    if strLen(val.asStr()) == 0 {
+        return false
+    }
+    if count > 0 {
+        let _c = out.add(",")
+    }
+    let _v = out.add(val.asStr())
+    count = count + 1
+    return true
+}
+
+/// Lists recent firewall inspection audit verdicts persisted in SQLite (`[]` when empty).
+func listFirewallEventsJson(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var out = Text.new()
+    var idx = dbGetValue(dbPath, "firewall_meta", "events_index", "")
+    let bs = Bytes.new()
+    always {
+        idx.free()
+        bs.free()
+    }
+    let _1 = out.add("[")
+    bs.addStr(idx.asStr())
+    let n = bs.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    var cnt: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var idBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = idBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                let _added = appendFirewallEventById(dbPath, idBuf.asStr(), edit cnt, edit out)
+                idBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let _2 = out.add("]")
+    return out
+}

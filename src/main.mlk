@@ -1,0 +1,972 @@
+//! `src.main` — Executable entry point, zero-trust HTTP API routes, and CLI/env runner for `mulk_app`.
+module src.main
+
+import hal.{console}
+import std.core.env.{envString}
+import std.core.str.{strLen, strEq, strContains, parseI64}
+import std.fmt.text.{jsonGetStr, jsonGetI64}
+import std.id.{muidNewTyped}
+import std.net.websearch.{webFetch, webFetchStatus, webExtractTitle, webHtmlToText}
+import std.os.os.{osArgsCount, osArg}
+import mulk.web.{webReqQueryParam, webReqBody, webSetRespStatus, webServeLive, webIsUnsafeUrlTarget}
+import src.lib.{clampScore, isStrictlyFreeModelId, appendJsonEscaped}
+import src.openrouter.{loadProjectEnv, getAgentDbPath, getHttpPort, isOpenRouterKeyConfigured, getOpenRouterKeyFingerprint, fetchLiveFreeModels}
+import src.agent.{initAgentState, getActiveModel, setActiveModel, dbTableCount, saveMemoryEntry, listMemoryJson, addKbDocument, listKbDocsJson, searchKbBm25, searchKbHybrid, saveVaultSecret, verifyVaultSecret, getSessionMessagesJson, clearSessionHistory, listRunReceiptsJson, runAgentTurn, runParallelFreeEnsemble}
+import src.security_rt.{runZeroHeapPqSelfTests, runFullMulkBenchmarkJson}
+import src.workflow.{runUmrahLeadWorkflow, approveAndCloseUmrahLead, listUmrahLeadsJson, getUmrahLeadByIdJson}
+import src.firewall.{runFirewallInspectionJson, runEgressGuardJson, listFirewallEventsJson}
+import src.pqc_notary.{sealNotaryEscrowReceiptJson, verifyNotaryReceiptJson, listNotaryReceiptsJson}
+import src.risk_engine.{runRiskCheckJson, runRiskBenchmarkJson, listRiskEventsJson}
+import src.ui.{renderDashboardHtml}
+
+/// Startup initializer executed automatically before `mulk serve` / `MULK_HTTP_PORT` server mode.
+task init
+    memory: heap
+    allow: [fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let _init = initAgentState(dbPath)
+}
+
+/// Serves the interactive Web Console UI for strictly-free OpenRouter live model selection and agent chat.
+route GET "/"
+    allow: [console]
+{
+    var html = renderDashboardHtml()
+    always {
+        html.free()
+    }
+    send html.asStr() to console
+}
+
+/// Returns service health, strict free-only flag, active model, API key readiness, and SQLite counters.
+route GET "/api/health"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let _init = initAgentState(dbPath)
+    var active = getActiveModel(dbPath)
+    always {
+        active.free()
+    }
+    let keyOk = isOpenRouterKeyConfigured()
+    let keyFp = getOpenRouterKeyFingerprint()
+    let pqKat = runZeroHeapPqSelfTests()
+    let runs = dbTableCount(dbPath, "runs")
+    let mems = dbTableCount(dbPath, "memory")
+    let kbs = dbTableCount(dbPath, "kb_docs")
+    var out = Text.new()
+    always {
+        out.free()
+    }
+    let _1 = out.add("{\"ok\":true,\"service\":\"mulk_agent\",\"strict_free_only\":true,\"active_model\":\"")
+    let _2 = appendJsonEscaped(active.asStr(), edit out)
+    let _3 = out.add("\",\"api_key_configured\":")
+    if keyOk {
+        let _kt = out.add("true")
+    } else {
+        let _kf = out.add("false")
+    }
+    let _fp1 = out.add(",\"key_fingerprint\":\"")
+    let _fp2 = appendJsonEscaped(keyFp, edit out)
+    let _pq1 = out.add("\",\"pq_kat_ok\":")
+    if pqKat {
+        let _pqt = out.add("true")
+    } else {
+        let _pqf = out.add("false")
+    }
+    let _4 = out.add(",\"runs\":")
+    let _5 = out.addInt(runs)
+    let _6 = out.add(",\"memories\":")
+    let _7 = out.addInt(mems)
+    let _8 = out.add(",\"kb_docs\":")
+    let _9 = out.addInt(kbs)
+    let _10 = out.add("}")
+    send out.asStr() to console
+}
+
+/// Fetches ONLY strictly-free (`$0`) live models from OpenRouter filtered by `q`, `min_ctx`, and `limit`.
+route GET "/api/models"
+    allow: [console, net, fs, env]
+{
+    let _env = loadProjectEnv()
+    let q = webReqQueryParam("q")
+    let minCtxParam = webReqQueryParam("min_ctx")
+    let limitParam = webReqQueryParam("limit")
+    let minCtx = parseI64(minCtxParam, 0)
+    var lim = parseI64(limitParam, 60)
+    if lim <= 0 {
+        lim = 60
+    }
+    var res = fetchLiveFreeModels(q, minCtx, lim)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Validates (strictly free-only + live catalog check) and updates the active model from JSON body `{"model":"..."}`.
+route POST "/api/model"
+    allow: [console, net, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let _init = initAgentState(dbPath)
+    let body = webReqBody()
+    let modelId = jsonGetStr(body, "model")
+    let verdict = setActiveModel(dbPath, modelId, true)
+    var out = Text.new()
+    always {
+        out.free()
+    }
+    if verdict.allowed {
+        let _s = webSetRespStatus(200)
+        var cur = getActiveModel(dbPath)
+        always {
+            cur.free()
+        }
+        let _1 = out.add("{\"ok\":true,\"strict_free_only\":true,\"active_model\":\"")
+        let _2 = appendJsonEscaped(cur.asStr(), edit out)
+        let _3 = out.add("\",\"reason\":\"")
+        let _4 = appendJsonEscaped(verdict.reason, edit out)
+        let _5 = out.add("\"}")
+    } else {
+        let _s = webSetRespStatus(403)
+        let _e1 = out.add("{\"ok\":false,\"strict_free_only\":true,\"error\":\"")
+        let _e2 = appendJsonEscaped(verdict.reason, edit out)
+        let _e3 = out.add("\"}")
+    }
+    send out.asStr() to console
+}
+
+/// Executes an autonomous multi-step OpenRouter agent turn with strict free-only enforcement and receipts.
+route POST "/api/chat"
+    allow: [console, net, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let _init = initAgentState(dbPath)
+    let body = webReqBody()
+    let sessionId = jsonGetStr(body, "session")
+    let prompt = jsonGetStr(body, "prompt")
+    let reqModel = jsonGetStr(body, "model")
+    let sysPrompt = jsonGetStr(body, "system")
+    let tempMilli = jsonGetI64(body, "temperature_milli", 300)
+    let maxTokens = jsonGetI64(body, "max_tokens", 2048)
+    let maxSteps = jsonGetI64(body, "max_steps", 4)
+    let autoFb = jsonGetI64(body, "auto_fallback", 1) != 0
+    if strLen(reqModel) > 0 && !isStrictlyFreeModelId(reqModel) {
+        let _s = webSetRespStatus(403)
+        send "{\"ok\":false,\"strict_free_only\":true,\"error\":\"blocked: paid models are strictly forbidden; only 'openrouter/free' or ':free' models are permitted\"}" to console
+        return
+    }
+    var res = runAgentTurn(dbPath, sessionId, reqModel, sysPrompt, prompt, tempMilli, maxTokens, maxSteps, autoFb)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Returns persisted conversation messages for session `id`.
+route GET "/api/session"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let sid = webReqQueryParam("id")
+    var res = getSessionMessagesJson(dbPath, sid)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Clears persisted conversation history for `{"session":"..."}`.
+route POST "/api/session/clear"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let sid = jsonGetStr(body, "session")
+    let ok = clearSessionHistory(dbPath, sid)
+    if ok {
+        send "{\"ok\":true}" to console
+    } else {
+        let _s = webSetRespStatus(500)
+        send "{\"ok\":false}" to console
+    }
+}
+
+/// Lists all persisted SQLite agent memory entries.
+route GET "/api/memory"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    var res = listMemoryJson(dbPath)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Saves a persistent SQLite memory entry from `{"key":"...","value":"..."}`.
+route POST "/api/memory"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let k = jsonGetStr(body, "key")
+    let v = jsonGetStr(body, "value")
+    if saveMemoryEntry(dbPath, k, v) {
+        send "{\"ok\":true}" to console
+    } else {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid memory key\"}" to console
+    }
+}
+
+/// Searches the Okapi BM25 knowledge base when `q` is provided, or lists all indexed KB documents.
+route GET "/api/kb"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let q = webReqQueryParam("q")
+    if strLen(q) > 0 {
+        var res = searchKbBm25(dbPath, q, 10)
+        always {
+            res.free()
+        }
+        send res.asStr() to console
+        return
+    }
+    var docs = listKbDocsJson(dbPath)
+    always {
+        docs.free()
+    }
+    send docs.asStr() to console
+}
+
+/// Indexes a document (`title`, `text`) or fetches & indexes a public `url` into SQLite + Okapi BM25.
+route POST "/api/kb"
+    allow: [console, net, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    var title = jsonGetStr(body, "title")
+    let url = jsonGetStr(body, "url")
+    let text = jsonGetStr(body, "text")
+    var out = Text.new()
+    always {
+        out.free()
+    }
+    var finalText = Text.new()
+    var finalTitle = Text.new()
+    var finalUrl = Text.new()
+    always {
+        finalText.free()
+        finalTitle.free()
+        finalUrl.free()
+    }
+    if strLen(url) > 0 {
+        if webIsUnsafeUrlTarget(url) {
+            let _s = webSetRespStatus(403)
+            let _b = out.add("{\"ok\":false,\"error\":\"blocked unsafe/private target URL\"}")
+            send out.asStr() to console
+            return
+        }
+        let html = webFetch(url)
+        let st = webFetchStatus()
+        if st < 200 || st >= 400 || strLen(html) == 0 {
+            let _s = webSetRespStatus(502)
+            let _e = out.add("{\"ok\":false,\"error\":\"failed to fetch URL\"}")
+            send out.asStr() to console
+            return
+        }
+        let extTitle = webExtractTitle(html)
+        let extText = webHtmlToText(html)
+        if strLen(title) > 0 {
+            let _t1 = finalTitle.add(title)
+        } else {
+            let _t2 = finalTitle.add(extTitle)
+        }
+        let _u1 = finalUrl.add(url)
+        let bs = Bytes.new()
+        always {
+            bs.free()
+        }
+        bs.addStr(extText)
+        var maxLen = bs.len()
+        if maxLen > 3000 {
+            maxLen = 3000
+        }
+        var k: i64 = 0
+        while k < maxLen {
+            let _b = finalText.addByte(bs.get(k))
+            k = k + 1
+        }
+    } else {
+        let _t = finalTitle.add(title)
+        let _u = finalUrl.add("local://note")
+        let _x = finalText.add(text)
+    }
+    let docId = muidNewTyped("kb")
+    if addKbDocument(dbPath, docId, finalUrl.asStr(), finalTitle.asStr(), finalText.asStr()) {
+        let _1 = out.add("{\"ok\":true,\"id\":\"")
+        let _2 = appendJsonEscaped(docId, edit out)
+        let _3 = out.add("\"}")
+    } else {
+        let _s = webSetRespStatus(400)
+        let _e = out.add("{\"ok\":false,\"error\":\"document text required\"}")
+    }
+    send out.asStr() to console
+}
+
+/// Returns recent MUID-256 PQ & SHA-256 / SCITT cryptographic run audit receipts.
+route GET "/api/runs"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    var res = listRunReceiptsJson(dbPath)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Runs live zero-heap SPSC ring, SHA-256/SHA3-256, checked arithmetic, and Post-Quantum FIPS 202/203/204 benchmarks.
+route GET "/api/bench"
+    allow: [console, clock]
+{
+    var res = runFullMulkBenchmarkJson()
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Searches Knowledge Base with Hybrid RAG (Okapi BM25 + zero-heap Cosine VectorDB + MVEC1 snapshot).
+route GET "/api/kb/hybrid"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let q = webReqQueryParam("q")
+    var res = searchKbHybrid(dbPath, q, 5)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Seals a secret under RFC 8439 ChaCha20-Poly1305 AEAD in SQLite vault (`{"key":"...","value":"..."}`).
+route POST "/api/vault/seal"
+    allow: [console, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let k = jsonGetStr(body, "key")
+    let v = jsonGetStr(body, "value")
+    if saveVaultSecret(dbPath, k, v) {
+        send "{\"ok\":true,\"cipher\":\"ChaCha20-Poly1305\"}" to console
+    } else {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"key and value required\"}" to console
+    }
+}
+
+/// Verifies a candidate value against the ChaCha20-Poly1305 AEAD vault in constant time (`{"key":"...","value":"..."}`).
+route POST "/api/vault/verify"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let k = jsonGetStr(body, "key")
+    let v = jsonGetStr(body, "value")
+    if verifyVaultSecret(dbPath, k, v) {
+        send "{\"ok\":true,\"verified\":true}" to console
+    } else {
+        send "{\"ok\":true,\"verified\":false}" to console
+    }
+}
+
+/// Runs two strictly-free OpenRouter models concurrently via Mulk `parallel { ... }` + Post-Quantum attestation.
+route POST "/api/ensemble"
+    allow: [console, net, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let _init = initAgentState(dbPath)
+    let body = webReqBody()
+    let prompt = jsonGetStr(body, "prompt")
+    let modelA = jsonGetStr(body, "model_a")
+    let modelB = jsonGetStr(body, "model_b")
+    if (strLen(modelA) > 0 && !isStrictlyFreeModelId(modelA)) || (strLen(modelB) > 0 && !isStrictlyFreeModelId(modelB)) {
+        let _s = webSetRespStatus(403)
+        send "{\"ok\":false,\"strict_free_only\":true,\"error\":\"blocked: paid models are strictly forbidden in ensemble\"}" to console
+        return
+    }
+    var res = runParallelFreeEnsemble(dbPath, modelA, modelB, prompt)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Runs the CrewAI/LangGraph Umrah Lead-to-Close multi-agent workflow up to the human approval checkpoint (`{"customer_name":"...","tier":"comfort","pilgrims":2,"budget_usd":4500,...}`).
+route POST "/api/umrah/lead"
+    allow: [console, net, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let reqModel = jsonGetStr(body, "model")
+    if strLen(reqModel) > 0 && !isStrictlyFreeModelId(reqModel) {
+        let _s = webSetRespStatus(403)
+        send "{\"ok\":false,\"strict_free_only\":true,\"error\":\"blocked: paid models are strictly forbidden in Umrah workflow\"}" to console
+        return
+    }
+    let cust = jsonGetStr(body, "customer_name")
+    let city = jsonGetStr(body, "departure_city")
+    let tier = jsonGetStr(body, "tier")
+    let pilgrims = jsonGetI64(body, "pilgrims", 2)
+    let nightsMk = jsonGetI64(body, "nights_makkah", 5)
+    let nightsMd = jsonGetI64(body, "nights_madinah", 4)
+    let budget = jsonGetI64(body, "budget_usd", 4500)
+    let ppMonths = jsonGetI64(body, "passport_months_valid", 12)
+    let ppNum = jsonGetStr(body, "passport_number")
+    let depDays = jsonGetI64(body, "departure_days_out", 30)
+    let notes = jsonGetStr(body, "notes")
+    let skipAi = jsonGetI64(body, "skip_ai", 0) != 0
+    var res = runUmrahLeadWorkflow(dbPath, cust, city, tier, pilgrims, nightsMk, nightsMd, budget, ppMonths, ppNum, depDays, reqModel, notes, skipAi)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Resumes a persisted `AWAITING_APPROVAL` Umrah StateGraph checkpoint to finalize sale (`CLOSED_WON` + ML-DSA-65 PQ contract) or mark `CLOSED_LOST`.
+route POST "/api/umrah/approve"
+    allow: [console, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let leadId = jsonGetStr(body, "lead_id")
+    let approve = jsonGetI64(body, "approve", 1) != 0
+    let depositPaid = jsonGetI64(body, "deposit_paid_usd", 0)
+    let ppNum = jsonGetStr(body, "passport_number")
+    let note = jsonGetStr(body, "note")
+    var res = approveAndCloseUmrahLead(dbPath, leadId, approve, depositPaid, ppNum, note)
+    always {
+        res.free()
+    }
+    if strLen(jsonGetStr(res.asStr(), "error")) > 0 {
+        let _s = webSetRespStatus(400)
+    }
+    send res.asStr() to console
+}
+
+/// Lists all persisted Umrah lead StateGraph checkpoints or returns one lead via `?id=umr_...`.
+route GET "/api/umrah/leads"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let leadId = webReqQueryParam("id")
+    if strLen(leadId) > 0 {
+        var one = getUmrahLeadByIdJson(dbPath, leadId)
+        always {
+            one.free()
+        }
+        send one.asStr() to console
+        return
+    }
+    var all = listUmrahLeadsJson(dbPath)
+    always {
+        all.free()
+    }
+    send all.asStr() to console
+}
+
+/// Inspects an inbound AI prompt, model, tool sandbox profile, and optional outbound URL (`{"prompt":"...","model":"openrouter/free","tool_profile":"readonly","tool":"kb_search"}`).
+route POST "/api/firewall/inspect"
+    allow: [console, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let prompt = jsonGetStr(body, "prompt")
+    let model = jsonGetStr(body, "model")
+    let profile = jsonGetStr(body, "tool_profile")
+    let tool = jsonGetStr(body, "tool")
+    let targetUrl = jsonGetStr(body, "url")
+    let allowDomains = jsonGetStr(body, "allow_domains")
+    let reqHttps = jsonGetI64(body, "require_https", 1) != 0
+    let maxRisk = jsonGetI64(body, "max_risk", 50)
+    var res = runFirewallInspectionJson(dbPath, prompt, model, profile, tool, targetUrl, allowDomains, reqHttps, maxRisk)
+    always {
+        res.free()
+    }
+    if strContains(res.asStr(), "\"allowed\":false") {
+        let _s = webSetRespStatus(403)
+    }
+    send res.asStr() to console
+}
+
+/// Validates an outbound URL against Mulk's SSRF filter, HTTPS policy, and exact authority-host CSV allowlist (`{"url":"...","allow_domains":"openrouter.ai"}`).
+route POST "/api/firewall/egress"
+    allow: [console, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let targetUrl = jsonGetStr(body, "url")
+    let allowDomains = jsonGetStr(body, "allow_domains")
+    let reqHttps = jsonGetI64(body, "require_https", 1) != 0
+    var res = runEgressGuardJson(dbPath, targetUrl, allowDomains, reqHttps)
+    always {
+        res.free()
+    }
+    if strContains(res.asStr(), "\"allowed\":false") {
+        let _s = webSetRespStatus(403)
+    }
+    send res.asStr() to console
+}
+
+/// Lists recent HMAC & SCITT firewall verdict audit entries stored in SQLite.
+route GET "/api/firewall/events"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    var res = listFirewallEventsJson(dbPath)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Seals a compliance or escrow document with NIST FIPS 202/203/204 (`SHA3-256`, `ML-KEM-768`, `ML-DSA-65`) and ChaCha20-Poly1305 AEAD.
+route POST "/api/notary/seal"
+    allow: [console, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let partyId = jsonGetStr(body, "party_id")
+    let jur = jsonGetStr(body, "jurisdiction")
+    let cents = jsonGetI64(body, "escrow_cents", 0)
+    let payload = jsonGetStr(body, "payload")
+    var res = sealNotaryEscrowReceiptJson(dbPath, partyId, jur, cents, payload)
+    always {
+        res.free()
+    }
+    if strContains(res.asStr(), "\"ok\":false") {
+        let _s = webSetRespStatus(400)
+    }
+    send res.asStr() to console
+}
+
+/// Verifies a persisted Post-Quantum notarization receipt against candidate payload and escrow metadata in constant time.
+route POST "/api/notary/verify"
+    allow: [console, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let notaryId = jsonGetStr(body, "notary_id")
+    let partyId = jsonGetStr(body, "party_id")
+    let jur = jsonGetStr(body, "jurisdiction")
+    let cents = jsonGetI64(body, "escrow_cents", 0)
+    let payload = jsonGetStr(body, "payload")
+    var res = verifyNotaryReceiptJson(dbPath, notaryId, partyId, jur, cents, payload)
+    always {
+        res.free()
+    }
+    if strContains(res.asStr(), "\"error\"") {
+        let _s = webSetRespStatus(404)
+    }
+    send res.asStr() to console
+}
+
+/// Lists all persisted Post-Quantum notarization receipts stored in SQLite.
+route GET "/api/notary/receipts"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    var res = listNotaryReceiptsJson(dbPath)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Evaluates deterministic zero-heap pre-trade financial risk controls, streams telemetry to SPSC ring, and logs signed receipt.
+route POST "/api/risk/check"
+    allow: [console, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    let sym = jsonGetStr(body, "symbol")
+    let side = jsonGetStr(body, "side")
+    let qty = jsonGetI64(body, "qty", 10)
+    let limitCents = jsonGetI64(body, "limit_price_cents", 10000)
+    let markCents = jsonGetI64(body, "mark_price_cents", 10000)
+    let posCents = jsonGetI64(body, "existing_pos_cents", 0)
+    let maxOrdCents = jsonGetI64(body, "max_order_notional_cents", 5000000)
+    let maxPosCents = jsonGetI64(body, "max_position_notional_cents", 20000000)
+    let maxBand = jsonGetI64(body, "max_band_bps", 250)
+    let killSw = jsonGetI64(body, "kill_switch", 0) != 0
+    var res = runRiskCheckJson(dbPath, sym, side, qty, limitCents, markCents, posCents, maxOrdCents, maxPosCents, maxBand, killSw)
+    always {
+        res.free()
+    }
+    if strContains(res.asStr(), "\"approved\":false") {
+        let _s = webSetRespStatus(403)
+    }
+    send res.asStr() to console
+}
+
+/// Lists persisted pre-trade risk circuit-breaker audit events.
+route GET "/api/risk/events"
+    allow: [console, fs, env]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    var res = listRiskEventsJson(dbPath)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Benchmarks 1,000 zero-heap pre-trade risk checks paired with lock-free SPSC telemetry pushes.
+route GET "/api/risk/bench"
+    allow: [console, clock]
+{
+    var res = runRiskBenchmarkJson()
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// CLI and environment-driven entrypoint supporting web serving, live free model selection, BM25 search, PQ benchmarks, and agent turns.
+task main
+    memory: heap
+    allow: [console, net, fs, env, clock]
+{
+    let _env = loadProjectEnv()
+    let dbPath = getAgentDbPath()
+    let _init = initAgentState(dbPath)
+    let argc = osArgsCount()
+    var wantServe = false
+    var wantModels = false
+    var wantRuns = false
+    var wantBench = false
+    var wantEnsemble = false
+    var wantHybrid = false
+    var wantUmrah = false
+    var wantFirewall = false
+    var wantNotary = false
+    var wantRisk = false
+    var modelFilter = Text.new()
+    var selectId = Text.new()
+    var overrideModel = Text.new()
+    var overrideModelB = Text.new()
+    var promptText = Text.new()
+    var sessionId = Text.new()
+    var kbSearchQ = Text.new()
+    var minCtx: i64 = 0
+    always {
+        modelFilter.free()
+        selectId.free()
+        overrideModel.free()
+        overrideModelB.free()
+        promptText.free()
+        sessionId.free()
+        kbSearchQ.free()
+    }
+    var idx: i64 = 1
+    while idx < argc {
+        let arg = osArg(idx)
+        if strEq(arg, "--serve") {
+            wantServe = true
+        } else {
+            if strEq(arg, "--runs") {
+                wantRuns = true
+            } else {
+                if strEq(arg, "--models") {
+                    wantModels = true
+                    if idx + 1 < argc {
+                        let nxt = osArg(idx + 1)
+                        if !strEq(nxt, "--serve") && !strEq(nxt, "--runs") {
+                            let _mf = modelFilter.add(nxt)
+                            idx = idx + 1
+                        }
+                    }
+                } else {
+                    if strEq(arg, "--select") && idx + 1 < argc {
+                        idx = idx + 1
+                        let _si = selectId.add(osArg(idx))
+                    } else {
+                        if strEq(arg, "--model") && idx + 1 < argc {
+                            idx = idx + 1
+                            let _om = overrideModel.add(osArg(idx))
+                        } else {
+                            if strEq(arg, "--prompt") && idx + 1 < argc {
+                                idx = idx + 1
+                                let _pt = promptText.add(osArg(idx))
+                            } else {
+                                if strEq(arg, "--session") && idx + 1 < argc {
+                                    idx = idx + 1
+                                    let _sd = sessionId.add(osArg(idx))
+                                } else {
+                                    if strEq(arg, "--kb-search") && idx + 1 < argc {
+                                        idx = idx + 1
+                                        let _kq = kbSearchQ.add(osArg(idx))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx = idx + 1
+    }
+    let envMode = envString("AGENT_MODE", "")
+    let envQuery = envString("AGENT_QUERY", "")
+    let envModel = envString("AGENT_MODEL", "")
+    let envPrompt = envString("AGENT_PROMPT", "")
+    let envSession = envString("AGENT_SESSION", "")
+    let envMinCtx = envString("AGENT_MIN_CTX", "0")
+    minCtx = parseI64(envMinCtx, 0)
+    if strEq(envMode, "serve") {
+        wantServe = true
+    }
+    if strEq(envMode, "models") {
+        wantModels = true
+    }
+    if strEq(envMode, "runs") {
+        wantRuns = true
+    }
+    if strEq(envMode, "bench") {
+        wantBench = true
+    }
+    if strEq(envMode, "ensemble") {
+        wantEnsemble = true
+    }
+    if strEq(envMode, "kb_hybrid") {
+        wantHybrid = true
+    }
+    if strEq(envMode, "umrah") {
+        wantUmrah = true
+    }
+    if strEq(envMode, "firewall") {
+        wantFirewall = true
+    }
+    if strEq(envMode, "notary") {
+        wantNotary = true
+    }
+    if strEq(envMode, "risk") {
+        wantRisk = true
+    }
+    let envModelB = envString("AGENT_MODEL_B", "")
+    if strLen(envModelB) > 0 {
+        let _eb = overrideModelB.add(envModelB)
+    }
+    if strEq(envMode, "kb_search") && strLen(envQuery) > 0 && strLen(kbSearchQ.asStr()) == 0 {
+        let _ek = kbSearchQ.add(envQuery)
+    }
+    if strLen(envQuery) > 0 && strLen(modelFilter.asStr()) == 0 {
+        let _eq = modelFilter.add(envQuery)
+    }
+    if strLen(envModel) > 0 {
+        if strEq(envMode, "select") && strLen(selectId.asStr()) == 0 {
+            let _es = selectId.add(envModel)
+        } else {
+            if strLen(overrideModel.asStr()) == 0 {
+                let _eo = overrideModel.add(envModel)
+            }
+        }
+    }
+    if strLen(envPrompt) > 0 && strLen(promptText.asStr()) == 0 {
+        let _ep = promptText.add(envPrompt)
+    }
+    if strLen(envSession) > 0 && strLen(sessionId.asStr()) == 0 {
+        let _esd = sessionId.add(envSession)
+    }
+    if wantServe {
+        let port = getHttpPort()
+        var msg = Text.new()
+        always {
+            msg.free()
+        }
+        let _s1 = msg.add("MulkAgent (STRICT FREE-ONLY) listening on http://127.0.0.1:")
+        let _s2 = msg.addInt(port)
+        send msg.asStr() to console
+        let _srv = webServeLive(port, 0)
+        return
+    }
+    if strLen(selectId.asStr()) > 0 {
+        let verdict = setActiveModel(dbPath, selectId.asStr(), true)
+        var out = Text.new()
+        always {
+            out.free()
+        }
+        if verdict.allowed {
+            let _1 = out.add("active_model=")
+            let _2 = out.add(selectId.asStr())
+            let _3 = out.add(" (")
+            let _4 = out.add(verdict.reason)
+            let _5 = out.add(")")
+        } else {
+            let _e1 = out.add("error: ")
+            let _e2 = out.add(verdict.reason)
+        }
+        send out.asStr() to console
+        return
+    }
+    if wantModels {
+        var res = fetchLiveFreeModels(modelFilter.asStr(), minCtx, 30)
+        always {
+            res.free()
+        }
+        send res.asStr() to console
+        return
+    }
+    if wantRuns {
+        var res = listRunReceiptsJson(dbPath)
+        always {
+            res.free()
+        }
+        send res.asStr() to console
+        return
+    }
+    if wantNotary {
+        let nParty = envString("NOTARY_PARTY", "ACME_ESCROW_01")
+        let nJur = envString("NOTARY_JURISDICTION", "US-NY")
+        let nCents = parseI64(envString("NOTARY_CENTS", "250000"), 250000)
+        let nPayload = envString("NOTARY_PAYLOAD", "Escrow milestone #1 released upon PQ verification")
+        var nRes = sealNotaryEscrowReceiptJson(dbPath, nParty, nJur, nCents, nPayload)
+        always {
+            nRes.free()
+        }
+        send nRes.asStr() to console
+        return
+    }
+    if wantRisk {
+        let rSym = envString("RISK_SYMBOL", "AAPL")
+        let rQty = parseI64(envString("RISK_QTY", "100"), 100)
+        let rLimit = parseI64(envString("RISK_LIMIT_CENTS", "19500"), 19500)
+        let rMark = parseI64(envString("RISK_MARK_CENTS", "19450"), 19450)
+        var rRes = runRiskCheckJson(dbPath, rSym, "BUY", rQty, rLimit, rMark, 500000, 5000000, 20000000, 250, false)
+        always {
+            rRes.free()
+        }
+        send rRes.asStr() to console
+        return
+    }
+    if wantBench {
+        var res = runFullMulkBenchmarkJson()
+        always {
+            res.free()
+        }
+        send res.asStr() to console
+        return
+    }
+    if wantHybrid {
+        var res = searchKbHybrid(dbPath, modelFilter.asStr(), 5)
+        always {
+            res.free()
+        }
+        send res.asStr() to console
+        return
+    }
+    if wantUmrah {
+        let uCust = envString("UMRAH_CUSTOMER", "Amina & Family")
+        let uCity = envString("UMRAH_CITY", "LHR")
+        let uTier = envString("UMRAH_TIER", "vip5")
+        let uPax = parseI64(envString("UMRAH_PILGRIMS", "4"), 4)
+        let uBudget = parseI64(envString("UMRAH_BUDGET", "8200"), 8200)
+        let uNotes = envString("UMRAH_NOTES", "Prefer close walking distance to Masjid al-Haram for elderly parents")
+        let uSkip = parseI64(envString("UMRAH_SKIP_AI", "0"), 0) != 0
+        var uRes = runUmrahLeadWorkflow(dbPath, uCust, uCity, uTier, uPax, 5, 4, uBudget, 12, "PK-UMR-884192", 35, overrideModel.asStr(), uNotes, uSkip)
+        always {
+            uRes.free()
+        }
+        send uRes.asStr() to console
+        return
+    }
+    if wantFirewall {
+        let fwPrompt = envString("FW_PROMPT", "Summarize Mulk capabilities safely.")
+        let fwModel = envString("FW_MODEL", "openrouter/free")
+        let fwProfile = envString("FW_PROFILE", "readonly")
+        let fwTool = envString("FW_TOOL", "kb_search")
+        let fwUrl = envString("FW_URL", "")
+        let fwDomains = envString("FW_DOMAINS", "openrouter.ai,example.com")
+        var fRes = runFirewallInspectionJson(dbPath, fwPrompt, fwModel, fwProfile, fwTool, fwUrl, fwDomains, true, 50)
+        always {
+            fRes.free()
+        }
+        send fRes.asStr() to console
+        return
+    }
+    if wantEnsemble {
+        var res = runParallelFreeEnsemble(dbPath, overrideModel.asStr(), overrideModelB.asStr(), promptText.asStr())
+        always {
+            res.free()
+        }
+        send res.asStr() to console
+        return
+    }
+    if strLen(kbSearchQ.asStr()) > 0 {
+        var res = searchKbBm25(dbPath, kbSearchQ.asStr(), 10)
+        always {
+            res.free()
+        }
+        send res.asStr() to console
+        return
+    }
+    if strLen(promptText.asStr()) > 0 {
+        var res = runAgentTurn(dbPath, sessionId.asStr(), overrideModel.asStr(), "", promptText.asStr(), 300, 2048, 4, true)
+        always {
+            res.free()
+        }
+        send res.asStr() to console
+        return
+    }
+    var active = getActiveModel(dbPath)
+    always {
+        active.free()
+    }
+    let scoreCheck = clampScore(100, 100)
+    assertEq(scoreCheck, 100)
+    var banner = Text.new()
+    always {
+        banner.free()
+    }
+    let _b1 = banner.add("MulkAgent ready (STRICT FREE-ONLY) | active_model=")
+    let _b2 = banner.add(active.asStr())
+    let _b3 = banner.add(" | api_key_configured=")
+    if isOpenRouterKeyConfigured() {
+        let _bt = banner.add("true")
+    } else {
+        let _bf = banner.add("false")
+    }
+    let _b4 = banner.add(" | bench: AGENT_MODE=bench mulk run src/main.mlk | web: AGENT_MODE=serve mulk run src/main.mlk | models: AGENT_MODE=models mulk run src/main.mlk | chat: AGENT_PROMPT=\"...\" mulk run src/main.mlk")
+    send banner.asStr() to console
+}

@@ -1,0 +1,7 @@
+{
+  "mulk.lsp.inlinePredictions": true,
+  "mulk.compiler": "auto",
+  "files.associations": {
+    "*.mlk": "mulk"
+  }
+}

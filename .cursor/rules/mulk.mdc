@@ -1,0 +1,7 @@
+---
+description: Mulk zero-trust language rules and verification commands
+globs: ["**/*.mlk", "Mulk.toml", "Mulk.lock"]
+alwaysApply: true
+---
+
+Follow `SKILLS.md` and run `mulk fmt`, `mulk check --diag=json`, `mulk test`, and `mulk audit --diag=json` after changes.

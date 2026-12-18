@@ -1,0 +1,1000 @@
+//! `src.lib` — Pure verified agent primitives, strict free-model guard, expression evaluator, and JSON helpers.
+module src.lib
+
+import std.core.str.{strLen, strEq, strContains, strContainsCi, strStartsWith, parseI64}
+import std.fmt.text.{jsonValidate, jsonGetStr, jsonGetI64}
+
+/// Policy decision returned by strict free-model enforcement checks.
+record FreePolicyVerdict {
+    /// `true` only when the model is strictly verified as free-tier (`$0`).
+    allowed: bool
+    /// Human-readable reason explaining acceptance or rejection.
+    reason: str
+}
+
+/// Strongly-typed local tool categories dispatched by the autonomous agent.
+enum ToolKind {
+    Calc
+    Time
+    MemorySave
+    MemoryGet
+    MemoryList
+    KbAdd
+    KbSearch
+    VectorSearch
+    VaultSeal
+    VaultVerify
+    WebFetch
+    Models
+    CryptoHash
+    PqVerify
+    Unknown
+}
+
+/// Clamps `value` into inclusive range `0..=maxVal` (`memory: noHeap`, `allow: []`).
+///
+/// # Parameters
+/// - `value`: Input value.
+/// - `maxVal`: Upper inclusive bound (`>= 0`).
+///
+/// # Returns
+/// Clamped integer in `0..=maxVal`.
+func clampScore(value: i64, maxVal: i64) -> i64
+    memory: noHeap
+    allow: []
+    requires: maxVal >= 0
+    ensures: result >= 0 && result <= maxVal
+{
+    if value < 0 {
+        return 0
+    }
+    if value > maxVal {
+        return maxVal
+    }
+    return value
+}
+
+/// Clamps temperature in milli-units (`0..=2000`, representing `0.000..=2.000`) (`memory: noHeap`, `allow: []`).
+func clampTemperatureMilli(tempMilli: i64) -> i64
+    memory: noHeap
+    allow: []
+    ensures: result >= 0 && result <= 2000
+{
+    return clampScore(tempMilli, 2000)
+}
+
+/// Clamps `maxTokens` into `1..=16384` (`memory: noHeap`, `allow: []`).
+func clampMaxTokens(maxTokens: i64) -> i64
+    memory: noHeap
+    allow: []
+    ensures: result >= 1 && result <= 16384
+{
+    if maxTokens < 1 {
+        return 1
+    }
+    if maxTokens > 16384 {
+        return 16384
+    }
+    return maxTokens
+}
+
+/// Clamps agent reasoning step budget into `1..=8` (`memory: noHeap`, `allow: []`).
+func clampAgentSteps(steps: i64) -> i64
+    memory: noHeap
+    allow: []
+    ensures: result >= 1 && result <= 8
+{
+    if steps < 1 {
+        return 1
+    }
+    if steps > 8 {
+        return 8
+    }
+    return steps
+}
+
+/// Validates an OpenRouter model identifier such as `"openrouter/free"` or `"meta-llama/llama-3.3-70b-instruct:free"`.
+func isValidModelId(modelId: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    let n = strLen(modelId)
+    if n < 3 || n > 128 {
+        return false
+    }
+    if !strContains(modelId, "/") {
+        return false
+    }
+    if strContains(modelId, " ") || strContains(modelId, "\n") || strContains(modelId, "\r") || strContains(modelId, "\"") || strContains(modelId, "\\") {
+        return false
+    }
+    return true
+}
+
+/// Returns `true` when `s` ends with the exact 5-byte `:free` suffix.
+func hasFreeSuffix(s: str) -> bool
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(s)
+    let n = bs.len()
+    if n < 6 {
+        return false
+    }
+    return bs.get(n - 5) == 58 && bs.get(n - 4) == 102 && bs.get(n - 3) == 114 && bs.get(n - 2) == 101 && bs.get(n - 1) == 101
+}
+
+/// Returns `true` if `priceStr` represents zero cost (`""`, `"0"`, `"0.0"`, or `"0.00"`).
+func isZeroPriceStr(priceStr: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    return strLen(priceStr) == 0 || strEq(priceStr, "0") || strEq(priceStr, "0.0") || strEq(priceStr, "0.00")
+}
+
+/// Strict free-model identifier check: allows ONLY `"openrouter/free"` or valid `<provider>/<name>:free` IDs.
+func isStrictlyFreeModelId(modelId: str) -> bool
+    memory: heap
+    allow: []
+{
+    if !isValidModelId(modelId) {
+        return false
+    }
+    if strEq(modelId, "openrouter/free") {
+        return true
+    }
+    return hasFreeSuffix(modelId)
+}
+
+/// Evaluates strict free-model policy against model ID and OpenRouter prompt/completion pricing fields.
+func evaluateStrictFreePolicy(modelId: str, promptPrice: str, completionPrice: str) -> FreePolicyVerdict
+    memory: heap
+    allow: []
+{
+    if !isValidModelId(modelId) {
+        return FreePolicyVerdict { allowed: false, reason: "invalid OpenRouter model id syntax" }
+    }
+    if !isStrictlyFreeModelId(modelId) {
+        return FreePolicyVerdict { allowed: false, reason: "paid models are strictly blocked; only 'openrouter/free' or ':free' models are permitted" }
+    }
+    if !isZeroPriceStr(promptPrice) || !isZeroPriceStr(completionPrice) {
+        return FreePolicyVerdict { allowed: false, reason: "non-zero OpenRouter pricing rejected by strict free-only policy" }
+    }
+    return FreePolicyVerdict { allowed: true, reason: "verified free-only OpenRouter model" }
+}
+
+/// Validates that a user prompt is non-empty and within bounded length (`<= 3800` bytes for JSON safety).
+func isSafePromptText(prompt: str) -> bool
+    memory: noHeap
+    allow: []
+{
+    let n = strLen(prompt)
+    return n > 0 && n <= 3800
+}
+
+/// Maps a string tool name to a strongly-typed `ToolKind` enum variant.
+func classifyTool(name: str) -> ToolKind
+    memory: noHeap
+    allow: []
+{
+    if strEq(name, "calc") {
+        return ToolKind.Calc
+    }
+    if strEq(name, "time") {
+        return ToolKind.Time
+    }
+    if strEq(name, "memory_save") {
+        return ToolKind.MemorySave
+    }
+    if strEq(name, "memory_get") {
+        return ToolKind.MemoryGet
+    }
+    if strEq(name, "memory_list") {
+        return ToolKind.MemoryList
+    }
+    if strEq(name, "kb_add") {
+        return ToolKind.KbAdd
+    }
+    if strEq(name, "kb_search") {
+        return ToolKind.KbSearch
+    }
+    if strEq(name, "vector_search") {
+        return ToolKind.VectorSearch
+    }
+    if strEq(name, "vault_seal") {
+        return ToolKind.VaultSeal
+    }
+    if strEq(name, "vault_verify") {
+        return ToolKind.VaultVerify
+    }
+    if strEq(name, "web_fetch") {
+        return ToolKind.WebFetch
+    }
+    if strEq(name, "models") {
+        return ToolKind.Models
+    }
+    if strEq(name, "hash") {
+        return ToolKind.CryptoHash
+    }
+    if strEq(name, "pq_verify") {
+        return ToolKind.PqVerify
+    }
+    return ToolKind.Unknown
+}
+
+/// Appends `raw` escaped as a JSON string body (without outer quotes) into `out`.
+func appendJsonEscaped(raw: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(raw)
+    var i: i64 = 0
+    let n = bs.len()
+    while i < n {
+        let ch = bs.get(i)
+        if ch == 34 {
+            let _1 = out.add("\\\"")
+        } else {
+            if ch == 92 {
+                let _2 = out.add("\\\\")
+            } else {
+                if ch == 10 {
+                    let _3 = out.add("\\n")
+                } else {
+                    if ch == 13 {
+                        let _4 = out.add("\\r")
+                    } else {
+                        if ch == 9 {
+                            let _5 = out.add("\\t")
+                        } else {
+                            if ch >= 32 {
+                                let _6 = out.addByte(ch)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+/// Escapes `raw` for safe embedding inside a JSON string literal (without outer quotes).
+func jsonEscape(raw: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var out = Text.new()
+    let _w = appendJsonEscaped(raw, edit out)
+    return out
+}
+
+/// Appends `milli` (`0..=2000`) formatted as decimal (e.g. `"0.700"`) into `out`.
+func appendMilliDecimal(milli: i64, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let c = clampTemperatureMilli(milli)
+    let whole = c / 1000
+    let frac = c % 1000
+    let _1 = out.addInt(whole)
+    let _2 = out.add(".")
+    if frac < 100 {
+        let _z1 = out.add("0")
+    }
+    if frac < 10 {
+        let _z2 = out.add("0")
+    }
+    let _3 = out.addInt(frac)
+    return c
+}
+
+/// Appends a JSON message object `{"role":"...","content":"..."}` into `out`.
+func appendChatMessageJson(role: str, content: str, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _1 = out.add("{\"role\":\"")
+    let _2 = appendJsonEscaped(role, edit out)
+    let _3 = out.add("\",\"content\":\"")
+    let _4 = appendJsonEscaped(content, edit out)
+    let _5 = out.add("\"}")
+    return 0
+}
+
+/// Builds a JSON message object `{"role":"...","content":"..."}` as an owned `TextBuf`.
+func buildChatMessageJson(role: str, content: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var out = Text.new()
+    let _w = appendChatMessageJson(role, content, edit out)
+    return out
+}
+
+/// Builds an OpenRouter `/chat/completions` JSON request body from a preformatted JSON `messagesArrayJson`.
+func buildOpenRouterPayload(modelId: str, messagesArrayJson: str, tempMilli: i64, maxTokens: i64) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let mt = clampMaxTokens(maxTokens)
+    var out = Text.new()
+    let _1 = out.add("{\"model\":\"")
+    let _2 = appendJsonEscaped(modelId, edit out)
+    let _3 = out.add("\",\"temperature\":")
+    let _4 = appendMilliDecimal(tempMilli, edit out)
+    let _5 = out.add(",\"max_tokens\":")
+    let _6 = out.addInt(mt)
+    let _7 = out.add(",\"messages\":")
+    let _8 = out.add(messagesArrayJson)
+    let _9 = out.add("}")
+    return out
+}
+
+/// Extracts `choices[0].message.content` (or `reasoning` if content is `null`/empty) from an OpenRouter response JSON.
+func extractOpenRouterReply(respJson: str) -> str
+    memory: noHeap
+    allow: []
+{
+    let content = jsonGetStr(respJson, "choices[0].message.content")
+    if strLen(content) > 0 && !strEq(content, "null") {
+        return content
+    }
+    let reasoning = jsonGetStr(respJson, "choices[0].message.reasoning")
+    if strLen(reasoning) > 0 && !strEq(reasoning, "null") {
+        return reasoning
+    }
+    return ""
+}
+
+/// Extracts `error.message` from an OpenRouter error JSON payload, or `""` if none.
+func extractOpenRouterError(respJson: str) -> str
+    memory: noHeap
+    allow: []
+{
+    return jsonGetStr(respJson, "error.message")
+}
+
+/// Extracts `usage.total_tokens` from an OpenRouter completion response JSON (`0` if absent).
+func extractOpenRouterTotalTokens(respJson: str) -> i64
+    memory: noHeap
+    allow: []
+{
+    return jsonGetI64(respJson, "usage.total_tokens", 0)
+}
+
+/// Trims leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`) from `s`.
+func trimAscii(s: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(s)
+    let n = bs.len()
+    var lo: i64 = 0
+    while lo < n && (bs.get(lo) == 32 || bs.get(lo) == 9 || bs.get(lo) == 10 || bs.get(lo) == 13) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && (bs.get(hi - 1) == 32 || bs.get(hi - 1) == 9 || bs.get(hi - 1) == 10 || bs.get(hi - 1) == 13) {
+        hi = hi - 1
+    }
+    var out = Text.new()
+    var i = lo
+    while i < hi {
+        let _1 = out.addByte(bs.get(i))
+        i = i + 1
+    }
+    return out
+}
+
+/// Scans `reply` starting at `cursor` for the next `TOOL:<name>|<arg>` or `<tool_call><name>|<arg>` directive, advancing `cursor`.
+func extractNextToolDirective(reply: str, edit cursor: i64) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(reply)
+    let n = bs.len()
+    var tb = Text.new()
+    always {
+        tb.free()
+    }
+    if cursor < 0 {
+        cursor = 0
+    }
+    var i = cursor
+    while i + 5 <= n {
+        var payloadStart: i64 = -1
+        if bs.get(i) == 84 && bs.get(i + 1) == 79 && bs.get(i + 2) == 79 && bs.get(i + 3) == 76 && bs.get(i + 4) == 58 {
+            payloadStart = i + 5
+        } else {
+            // Also accept `<tool_call>` prefix when models omit `TOOL:` inside XML tags
+            if i + 11 <= n && bs.get(i) == 60 && bs.get(i + 1) == 116 && bs.get(i + 2) == 111 && bs.get(i + 3) == 111 && bs.get(i + 4) == 108 && bs.get(i + 5) == 95 && bs.get(i + 6) == 99 && bs.get(i + 7) == 97 && bs.get(i + 8) == 108 && bs.get(i + 9) == 108 && bs.get(i + 10) == 62 {
+                var p = i + 11
+                while p < n && (bs.get(p) == 32 || bs.get(p) == 10 || bs.get(p) == 13 || bs.get(p) == 9) {
+                    p = p + 1
+                }
+                if p + 5 <= n && bs.get(p) == 84 && bs.get(p + 1) == 79 && bs.get(p + 2) == 79 && bs.get(p + 3) == 76 && bs.get(p + 4) == 58 {
+                    p = p + 5
+                }
+                payloadStart = p
+            }
+        }
+        if payloadStart >= 0 {
+            var lineEnd = payloadStart
+            while lineEnd < n && bs.get(lineEnd) != 10 && bs.get(lineEnd) != 13 && bs.get(lineEnd) != 60 && bs.get(lineEnd) != 96 {
+                lineEnd = lineEnd + 1
+            }
+            var k = payloadStart
+            while k < lineEnd {
+                let _1 = tb.addByte(bs.get(k))
+                k = k + 1
+            }
+            cursor = lineEnd
+            return trimAscii(tb.asStr())
+        }
+        i = i + 1
+    }
+    cursor = n
+    return trimAscii("")
+}
+
+/// Parses the first `TOOL:<name>|<arg>` directive from `reply`, returning `"<name>|<arg>"` or empty `TextBuf` if none.
+func extractToolDirective(reply: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var cur: i64 = 0
+    return extractNextToolDirective(reply, edit cur)
+}
+
+/// Splits `directive` (`"<name>|<arg>"`) and returns the tool name before `|`.
+func toolDirectiveName(directive: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(directive)
+    let n = bs.len()
+    var raw = Text.new()
+    always {
+        raw.free()
+    }
+    var i: i64 = 0
+    while i < n && bs.get(i) != 124 {
+        let _1 = raw.addByte(bs.get(i))
+        i = i + 1
+    }
+    return trimAscii(raw.asStr())
+}
+
+/// Splits `directive` (`"<name>|<arg>"`) and returns the argument after `|`.
+func toolDirectiveArg(directive: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(directive)
+    let n = bs.len()
+    var i: i64 = 0
+    while i < n && bs.get(i) != 124 {
+        i = i + 1
+    }
+    var raw = Text.new()
+    always {
+        raw.free()
+    }
+    if i < n && bs.get(i) == 124 {
+        i = i + 1
+        while i < n {
+            let _1 = raw.addByte(bs.get(i))
+            i = i + 1
+        }
+    }
+    return trimAscii(raw.asStr())
+}
+
+/// Recursive-descent parser state helper: skips spaces in `bs` starting at `pos`.
+func skipSpacesBytes(bs: Bytes, edit pos: i64) -> i64
+    memory: heap
+    allow: []
+{
+    let n = bs.len()
+    while pos < n && (bs.get(pos) == 32 || bs.get(pos) == 9) {
+        pos = pos + 1
+    }
+    return pos
+}
+
+/// Parses an integer factor (parenthesized expression, unary `-`, or decimal digits) safely.
+func parseExprFactor(bs: Bytes, edit pos: i64, depth: i64, edit errOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    if depth > 16 {
+        if strLen(errOut.asStr()) == 0 {
+            let _e = errOut.add("error: expression nesting too deep")
+        }
+        return 0
+    }
+    let _sp = skipSpacesBytes(bs, edit pos)
+    let n = bs.len()
+    if pos >= n {
+        if strLen(errOut.asStr()) == 0 {
+            let _e = errOut.add("error: unexpected end of expression")
+        }
+        return 0
+    }
+    let c = bs.get(pos)
+    if c == 45 {
+        pos = pos + 1
+        let inner = parseExprFactor(bs, edit pos, depth + 1, edit errOut)
+        let neg = checkedSub(0, inner)
+        if let v = neg {
+            return v
+        }
+        if strLen(errOut.asStr()) == 0 {
+            let _e = errOut.add("error: integer overflow")
+        }
+        return 0
+    }
+    if c == 40 {
+        pos = pos + 1
+        let val = parseExprAddSub(bs, edit pos, depth + 1, edit errOut)
+        let _sp2 = skipSpacesBytes(bs, edit pos)
+        if pos >= n || bs.get(pos) != 41 {
+            if strLen(errOut.asStr()) == 0 {
+                let _e = errOut.add("error: missing closing ')'")
+            }
+            return 0
+        }
+        pos = pos + 1
+        return val
+    }
+    if c < 48 || c > 57 {
+        if strLen(errOut.asStr()) == 0 {
+            let _e = errOut.add("error: invalid token in expression")
+        }
+        return 0
+    }
+    var acc: i64 = 0
+    while pos < n && bs.get(pos) >= 48 && bs.get(pos) <= 57 {
+        let d = bs.get(pos) - 48
+        let mul = checkedMul(acc, 10)
+        if let m = mul {
+            let nxt = checkedAdd(m, d)
+            if let sum = nxt {
+                acc = sum
+            } else {
+                if strLen(errOut.asStr()) == 0 {
+                    let _e = errOut.add("error: integer overflow")
+                }
+                return 0
+            }
+        } else {
+            if strLen(errOut.asStr()) == 0 {
+                let _e = errOut.add("error: integer overflow")
+            }
+            return 0
+        }
+        pos = pos + 1
+    }
+    return acc
+}
+
+/// Parses `*`, `/`, `%` terms with left-associative checked 64-bit integer arithmetic.
+func parseExprMulDiv(bs: Bytes, edit pos: i64, depth: i64, edit errOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var lhs = parseExprFactor(bs, edit pos, depth + 1, edit errOut)
+    let n = bs.len()
+    while strLen(errOut.asStr()) == 0 {
+        let _sp = skipSpacesBytes(bs, edit pos)
+        if pos >= n {
+            break
+        }
+        let op = bs.get(pos)
+        if op != 42 && op != 47 && op != 37 {
+            break
+        }
+        pos = pos + 1
+        let rhs = parseExprFactor(bs, edit pos, depth + 1, edit errOut)
+        if strLen(errOut.asStr()) > 0 {
+            break
+        }
+        if op == 42 {
+            let r = checkedMul(lhs, rhs)
+            if let v = r {
+                lhs = v
+            } else {
+                let _e = errOut.add("error: integer overflow")
+                break
+            }
+        } else {
+            if rhs == 0 {
+                if op == 47 {
+                    let _e = errOut.add("error: division by zero")
+                } else {
+                    let _e = errOut.add("error: modulo by zero")
+                }
+                break
+            }
+            if op == 47 {
+                lhs = lhs / rhs
+            } else {
+                lhs = lhs % rhs
+            }
+        }
+    }
+    return lhs
+}
+
+/// Parses `+` and `-` expressions with checked 64-bit integer arithmetic.
+func parseExprAddSub(bs: Bytes, edit pos: i64, depth: i64, edit errOut: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    var lhs = parseExprMulDiv(bs, edit pos, depth + 1, edit errOut)
+    let n = bs.len()
+    while strLen(errOut.asStr()) == 0 {
+        let _sp = skipSpacesBytes(bs, edit pos)
+        if pos >= n {
+            break
+        }
+        let op = bs.get(pos)
+        if op != 43 && op != 45 {
+            break
+        }
+        pos = pos + 1
+        let rhs = parseExprMulDiv(bs, edit pos, depth + 1, edit errOut)
+        if strLen(errOut.asStr()) > 0 {
+            break
+        }
+        if op == 43 {
+            let r = checkedAdd(lhs, rhs)
+            if let v = r {
+                lhs = v
+            } else {
+                let _e = errOut.add("error: integer overflow")
+                break
+            }
+        } else {
+            let r = checkedSub(lhs, rhs)
+            if let v = r {
+                lhs = v
+            } else {
+                let _e = errOut.add("error: integer overflow")
+                break
+            }
+        }
+    }
+    return lhs
+}
+
+/// Evaluates multi-term integer arithmetic (`+`, `-`, `*`, `/`, `%`, parentheses, unary `-`) safely without trapping.
+func evalSafeArithmetic(expr: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var cleanT = trimAscii(expr)
+    let bs = Bytes.new()
+    always {
+        bs.free()
+        cleanT.free()
+    }
+    bs.addStr(cleanT.asStr())
+    var out = Text.new()
+    if bs.len() == 0 {
+        let _e = out.add("error: empty expression")
+        return out
+    }
+    var pos: i64 = 0
+    var errBuf = Text.new()
+    always {
+        errBuf.free()
+    }
+    let val = parseExprAddSub(bs, edit pos, 0, edit errBuf)
+    let _sp = skipSpacesBytes(bs, edit pos)
+    if strLen(errBuf.asStr()) > 0 {
+        let _e = out.add(errBuf.asStr())
+        return out
+    }
+    if pos < bs.len() {
+        let _e = out.add("error: unexpected trailing characters")
+        return out
+    }
+    let _ok = out.addInt(val)
+    return out
+}
+
+/// Scans an OpenRouter `/api/v1/models` JSON response, strictly keeping ONLY verified free (`$0`) models.
+func filterOpenRouterModelsJson(rawJson: str, query: str, minCtx: i64, limit: i64) -> TextBuf
+    memory: heap
+    allow: []
+{
+    let maxOut = clampScore(limit, 100)
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(rawJson)
+    let n = bs.len()
+    var pos: i64 = 0
+    var foundData = false
+    while pos + 6 < n {
+        if bs.get(pos) == 34 && bs.get(pos + 1) == 100 && bs.get(pos + 2) == 97 && bs.get(pos + 3) == 116 && bs.get(pos + 4) == 97 && bs.get(pos + 5) == 34 {
+            var k = pos + 6
+            while k < n && (bs.get(k) == 32 || bs.get(k) == 9 || bs.get(k) == 10 || bs.get(k) == 13 || bs.get(k) == 58) {
+                k = k + 1
+            }
+            if k < n && bs.get(k) == 91 {
+                pos = k + 1
+                foundData = true
+                break
+            }
+        }
+        pos = pos + 1
+    }
+    var out = Text.new()
+    if !foundData {
+        let errMsg = extractOpenRouterError(rawJson)
+        let _1 = out.add("{\"ok\":false,\"error\":\"")
+        if strLen(errMsg) > 0 {
+            let _2 = appendJsonEscaped(errMsg, edit out)
+        } else {
+            let _3 = out.add("invalid or empty OpenRouter /models response")
+        }
+        let _4 = out.add("\",\"models\":[]}")
+        return out
+    }
+    var modelsArr = Text.new()
+    always {
+        modelsArr.free()
+    }
+    let _ma0 = modelsArr.add("[")
+    var totalCount: i64 = 0
+    var freeTotalCount: i64 = 0
+    var matchedCount: i64 = 0
+    var emittedCount: i64 = 0
+    while pos < n {
+        let b = bs.get(pos)
+        if b == 93 {
+            break
+        }
+        if b == 123 {
+            let objStart = pos
+            var depth: i64 = 0
+            var inStr = false
+            var escaped = false
+            while pos < n {
+                let c = bs.get(pos)
+                if inStr {
+                    if escaped {
+                        escaped = false
+                    } else {
+                        if c == 92 {
+                            escaped = true
+                        } else {
+                            if c == 34 {
+                                inStr = false
+                            }
+                        }
+                    }
+                } else {
+                    if c == 34 {
+                        inStr = true
+                    } else {
+                        if c == 123 {
+                            depth = depth + 1
+                        } else {
+                            if c == 125 {
+                                depth = depth - 1
+                                if depth == 0 {
+                                    pos = pos + 1
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = pos + 1
+            }
+            let objLen = pos - objStart
+            if objLen > 2 && objLen <= 16384 {
+                var objT = Text.new()
+                var k = objStart
+                while k < pos {
+                    let _ok = objT.addByte(bs.get(k))
+                    k = k + 1
+                }
+                totalCount = totalCount + 1
+                let objS = objT.asStr()
+                let mid = jsonGetStr(objS, "id")
+                let mname = jsonGetStr(objS, "name")
+                let ctxLen = jsonGetI64(objS, "context_length", 0)
+                let pPrompt = jsonGetStr(objS, "pricing.prompt")
+                let pComp = jsonGetStr(objS, "pricing.completion")
+                let verdict = evaluateStrictFreePolicy(mid, pPrompt, pComp)
+                if verdict.allowed {
+                    freeTotalCount = freeTotalCount + 1
+                    var matchesQ = true
+                    if strLen(query) > 0 {
+                        matchesQ = strContainsCi(mid, query) || strContainsCi(mname, query)
+                    }
+                    if minCtx > 0 && ctxLen < minCtx {
+                        matchesQ = false
+                    }
+                    if matchesQ {
+                        matchedCount = matchedCount + 1
+                        if emittedCount < maxOut {
+                            if emittedCount > 0 {
+                                let _cm = modelsArr.add(",")
+                            }
+                            let _o1 = modelsArr.add("{\"id\":\"")
+                            let _o2 = appendJsonEscaped(mid, edit modelsArr)
+                            let _o3 = modelsArr.add("\",\"name\":\"")
+                            let _o4 = appendJsonEscaped(mname, edit modelsArr)
+                            let _o5 = modelsArr.add("\",\"context_length\":")
+                            let _o6 = modelsArr.addInt(ctxLen)
+                            let _o7 = modelsArr.add(",\"prompt_price\":\"0\",\"completion_price\":\"0\",\"is_free\":true}")
+                            emittedCount = emittedCount + 1
+                        }
+                    }
+                }
+                objT.free()
+            }
+        } else {
+            pos = pos + 1
+        }
+    }
+    let _maEnd = modelsArr.add("]")
+    let _f1 = out.add("{\"ok\":true,\"strict_free_only\":true,\"total_catalog\":")
+    let _f2 = out.addInt(totalCount)
+    let _f3 = out.add(",\"free_available\":")
+    let _f4 = out.addInt(freeTotalCount)
+    let _f5 = out.add(",\"matched\":")
+    let _f6 = out.addInt(matchedCount)
+    let _f7 = out.add(",\"returned\":")
+    let _f8 = out.addInt(emittedCount)
+    let _f9 = out.add(",\"models\":")
+    let _f10 = out.add(modelsArr.asStr())
+    let _f11 = out.add("}")
+    return out
+}
+
+/// Adds `newKey` to a newline-delimited index string if not already present (bounded to 64 entries).
+func appendUniqueIndexKey(existing: str, newKey: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var out = Text.new()
+    var cleanKey = trimAscii(newKey)
+    always {
+        cleanKey.free()
+    }
+    let ks = cleanKey.asStr()
+    if strLen(ks) == 0 {
+        let _e = out.add(existing)
+        return out
+    }
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(existing)
+    let n = bs.len()
+    var start: i64 = 0
+    var count: i64 = 0
+    var already = false
+    var i: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var lineT = Text.new()
+                var k = start
+                while k < i {
+                    let _b = lineT.addByte(bs.get(k))
+                    k = k + 1
+                }
+                if strEq(lineT.asStr(), ks) {
+                    already = true
+                }
+                if count < 63 {
+                    if count > 0 {
+                        let _nl = out.add("\n")
+                    }
+                    let _ln = out.add(lineT.asStr())
+                    count = count + 1
+                }
+                lineT.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if !already && count < 64 {
+        if count > 0 {
+            let _nl2 = out.add("\n")
+        }
+        let _add = out.add(ks)
+    }
+    return out
+}
+
+test "clampScore enforces 0..=maxVal contract"
+    allow: []
+{
+    assertEq(clampScore(-5, 100), 0)
+    assertEq(clampScore(42, 100), 42)
+    assertEq(clampScore(250, 100), 100)
+}
+
+test "strict free-only policy blocks all paid and non-free models"
+    allow: []
+{
+    let v1 = evaluateStrictFreePolicy("openrouter/free", "0", "0")
+    assert(v1.allowed)
+    let v2 = evaluateStrictFreePolicy("deepseek/deepseek-chat:free", "0", "0")
+    assert(v2.allowed)
+    let v3 = evaluateStrictFreePolicy("anthropic/claude-sonnet-4", "0.000003", "0.000015")
+    assert(!v3.allowed)
+    let v4 = evaluateStrictFreePolicy("google/lyria-4", "0", "0")
+    assert(!v4.allowed)
+    let v5 = evaluateStrictFreePolicy("meta-llama/llama:free", "0.0001", "0")
+    assert(!v5.allowed)
+}
+
+test "recursive descent arithmetic calculator handles precedence and parentheses"
+    allow: []
+{
+    var r1 = evalSafeArithmetic("(10 + 20) * 3 - 5")
+    assertEq(r1.asStr(), "85")
+    r1.free()
+    var r2 = evalSafeArithmetic("2 + 3 * 4")
+    assertEq(r2.asStr(), "14")
+    r2.free()
+    var r3 = evalSafeArithmetic("-15 + 40 / 4")
+    assertEq(r3.asStr(), "-5")
+    r3.free()
+    var r4 = evalSafeArithmetic("10 / (5 - 5)")
+    assertEq(r4.asStr(), "error: division by zero")
+    r4.free()
+}
+
+test "filterOpenRouterModelsJson strips paid models strictly"
+    allow: []
+{
+    let sample = "{\"data\":[{\"id\":\"openrouter/free\",\"name\":\"Free Router\",\"context_length\":131072,\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\"}},{\"id\":\"anthropic/claude-sonnet-4\",\"name\":\"Claude Sonnet 4\",\"context_length\":200000,\"pricing\":{\"prompt\":\"0.000003\",\"completion\":\"0.000015\"}},{\"id\":\"google/gemini-2.5-pro\",\"name\":\"Paid Gemini\",\"context_length\":1000000,\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\"}},{\"id\":\"qwen/qwen3-coder:free\",\"name\":\"Qwen3 Coder Free\",\"context_length\":262144,\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\"}}]}"
+    var filtered = filterOpenRouterModelsJson(sample, "", 0, 10)
+    let fs = filtered.asStr()
+    assertEq(jsonValidate(fs), 1)
+    assertEq(jsonGetI64(fs, "total_catalog", 0), 4)
+    assertEq(jsonGetI64(fs, "free_available", 0), 2)
+    assertEq(jsonGetI64(fs, "matched", 0), 2)
+    assertEq(jsonGetStr(fs, "models[0].id"), "openrouter/free")
+    assertEq(jsonGetStr(fs, "models[1].id"), "qwen/qwen3-coder:free")
+    filtered.free()
+}

@@ -1,0 +1,19 @@
+# name: Mulk CI
+
+# on:
+#   push:
+#     branches: [main, master]
+#   pull_request:
+
+# jobs:
+#   verify:
+#     runs-on: ubuntu-latest
+#     steps:
+#       - uses: actions/checkout@v4
+#       - run: curl -fsSL https://raw.githubusercontent.com/mulklang/mulk/master/scripts/install.sh | bash
+#       - run: ~/.mulk/bin/mulk approve --check
+#       - run: ~/.mulk/bin/mulk fmt --check src/main.mlk src/lib.mlk src/openrouter.mlk src/agent.mlk src/security_rt.mlk src/ui.mlk tests/main_test.mlk
+#       - run: ~/.mulk/bin/mulk doc --check src/main.mlk src/lib.mlk src/openrouter.mlk src/agent.mlk src/security_rt.mlk src/ui.mlk
+#       - run: ~/.mulk/bin/mulk check --diag=json src/main.mlk
+#       - run: ~/.mulk/bin/mulk test --diag=json .
+#       - run: ~/.mulk/bin/mulk audit --diag=json src/main.mlk

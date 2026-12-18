@@ -1,0 +1,1635 @@
+//! `src.agent` — Persistent SQLite state, strict free-only model selection, Okapi BM25 RAG, MUID/SHA-256 receipts, and multi-step OpenRouter agent loop.
+module src.agent
+
+import std.core.str.{strLen, strEq, strContains, strStartsWith}
+import std.crypto.{sha256Hex}
+import std.data.sqlite.{sqliteOpen, sqliteInsert, sqliteCount, sqliteFindVal, sqliteClose}
+import std.fmt.text.{jsonValidate, jsonGetStr, jsonGetI64}
+import std.fs.file.{fsMkdirAll}
+import std.id.{muidNewTyped}
+import std.net.websearch.{webFetch, webFetchStatus, webExtractTitle, webHtmlToText, searchIndexOpen, searchIndexAdd, searchQueryJson, searchIndexClose}
+import std.db.vector.{vecOpen, vecUpsert, vecHttpSearchJson, vecSaveSnapshot, vecClose}
+import std.sync.{ringOpen, ringPush, ringPop, ringClose}
+import std.time.clock.{monotonicNs, unixMs}
+import mulk.web.{webIsUnsafeUrlTarget, webScittReceipt}
+import src.lib.{FreePolicyVerdict, ToolKind, clampScore, clampTemperatureMilli, clampMaxTokens, clampAgentSteps, isStrictlyFreeModelId, isSafePromptText, classifyTool, appendJsonEscaped, appendChatMessageJson, extractOpenRouterReply, extractOpenRouterError, extractOpenRouterTotalTokens, extractNextToolDirective, extractToolDirective, toolDirectiveName, toolDirectiveArg, evalSafeArithmetic, trimAscii, appendUniqueIndexKey}
+import src.openrouter.{getOpenRouterDefaultModel, fetchLiveFreeModels, verifyModelLiveFree, pickFallbackFreeModel, callOpenRouterChat}
+import src.security_rt.{PqAttestation, computeSlaScore, computeSha3Hex, runZeroHeapPqSelfTests, attestPayloadPostQuantum, sealVaultEntry, verifyVaultEntry, embedText4D, vec4ToCsv}
+
+/// Reads a string value for `key` inside SQLite table `table` at `dbPath`, returning `fallback` when absent.
+func dbGetValue(dbPath: str, table: str, key: str, fallback: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var out = Text.new()
+    let db = sqliteOpen(dbPath)
+    if db < 0 {
+        let _fb = out.add(fallback)
+        return out
+    }
+    let val = sqliteFindVal(db, table, key)
+    if strLen(val) > 0 {
+        let _v = out.add(val)
+    } else {
+        let _fb = out.add(fallback)
+    }
+    let _cl = sqliteClose(db)
+    return out
+}
+
+/// Persists `(table, key, value, amount)` in SQLite at `dbPath`, returning `true` on success.
+func dbSetValue(dbPath: str, table: str, key: str, value: str, amount: i64) -> bool
+    memory: heap
+    allow: [fs]
+{
+    let db = sqliteOpen(dbPath)
+    if db < 0 {
+        return false
+    }
+    let rc = sqliteInsert(db, table, key, value, amount)
+    let _cl = sqliteClose(db)
+    return rc >= 0
+}
+
+/// Returns total row count in SQLite `table` at `dbPath`.
+func dbTableCount(dbPath: str, table: str) -> i64
+    memory: heap
+    allow: [fs]
+{
+    let db = sqliteOpen(dbPath)
+    if db < 0 {
+        return 0
+    }
+    let cnt = sqliteCount(db, table)
+    let _cl = sqliteClose(db)
+    return cnt
+}
+
+/// Initializes agent SQLite storage and ensures `active_model` is strictly free-only.
+func initAgentState(dbPath: str) -> bool
+    memory: heap
+    allow: [fs, env]
+{
+    if strStartsWith(dbPath, "data/") {
+        let _mk = fsMkdirAll("data")
+    }
+    var cur = dbGetValue(dbPath, "settings", "active_model", "")
+    always {
+        cur.free()
+    }
+    if strLen(cur.asStr()) == 0 || !isStrictlyFreeModelId(cur.asStr()) {
+        var defModel = getOpenRouterDefaultModel()
+        always {
+            defModel.free()
+        }
+        return dbSetValue(dbPath, "settings", "active_model", defModel.asStr(), 1)
+    }
+    return true
+}
+
+/// Returns the currently selected strictly-free OpenRouter model ID from SQLite.
+func getActiveModel(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs, env]
+{
+    var defModel = getOpenRouterDefaultModel()
+    always {
+        defModel.free()
+    }
+    var cur = dbGetValue(dbPath, "settings", "active_model", defModel.asStr())
+    if isStrictlyFreeModelId(cur.asStr()) {
+        return cur
+    }
+    cur.free()
+    var safeOut = Text.new()
+    let _s = safeOut.add("openrouter/free")
+    return safeOut
+}
+
+/// Validates (strictly free-only, optionally live-checked against OpenRouter) and persists active model ID.
+func setActiveModel(dbPath: str, modelId: str, verifyLive: bool) -> FreePolicyVerdict
+    memory: heap
+    allow: [net, fs, env]
+{
+    var trimmed = trimAscii(modelId)
+    always {
+        trimmed.free()
+    }
+    let ms = trimmed.asStr()
+    if !isStrictlyFreeModelId(ms) {
+        return FreePolicyVerdict { allowed: false, reason: "blocked: only 'openrouter/free' or ':free' models are permitted" }
+    }
+    if verifyLive {
+        let v = verifyModelLiveFree(ms)
+        if !v.allowed {
+            return v
+        }
+    }
+    if !dbSetValue(dbPath, "settings", "active_model", ms, 1) {
+        return FreePolicyVerdict { allowed: false, reason: "failed to persist active model in SQLite" }
+    }
+    return FreePolicyVerdict { allowed: true, reason: "active free model updated" }
+}
+
+/// Saves a persistent memory `(key, value)` and registers `key` in the memory key index.
+func saveMemoryEntry(dbPath: str, key: str, value: str) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var kT = trimAscii(key)
+    var vT = trimAscii(value)
+    always {
+        kT.free()
+        vT.free()
+    }
+    if strLen(kT.asStr()) == 0 {
+        return false
+    }
+    if !dbSetValue(dbPath, "memory", kT.asStr(), vT.asStr(), 1) {
+        return false
+    }
+    var idx = dbGetValue(dbPath, "memory_meta", "keys_index", "")
+    var nextIdx = appendUniqueIndexKey(idx.asStr(), kT.asStr())
+    always {
+        idx.free()
+        nextIdx.free()
+    }
+    return dbSetValue(dbPath, "memory_meta", "keys_index", nextIdx.asStr(), 1)
+}
+
+/// Lists all saved memory keys and values as JSON `{"ok":true,"items":[...]}`.
+func listMemoryJson(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var idx = dbGetValue(dbPath, "memory_meta", "keys_index", "")
+    let bs = Bytes.new()
+    always {
+        idx.free()
+        bs.free()
+    }
+    bs.addStr(idx.asStr())
+    var out = Text.new()
+    let _1 = out.add("{\"ok\":true,\"items\":[")
+    let n = bs.len()
+    var start: i64 = 0
+    var count: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var kBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = kBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                var valBuf = dbGetValue(dbPath, "memory", kBuf.asStr(), "")
+                if count > 0 {
+                    let _cm = out.add(",")
+                }
+                let _i1 = out.add("{\"key\":\"")
+                let _i2 = appendJsonEscaped(kBuf.asStr(), edit out)
+                let _i3 = out.add("\",\"value\":\"")
+                let _i4 = appendJsonEscaped(valBuf.asStr(), edit out)
+                let _i5 = out.add("\"}")
+                count = count + 1
+                valBuf.free()
+                kBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let _2 = out.add("]}")
+    return out
+}
+
+/// Indexes a document `(docId, url, title, cleanText)` into SQLite KB storage (`kb_docs` + `kb_meta`).
+func addKbDocument(dbPath: str, docId: str, url: str, title: str, cleanText: str) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var idT = trimAscii(docId)
+    always {
+        idT.free()
+    }
+    if strLen(idT.asStr()) == 0 || strLen(cleanText) == 0 {
+        return false
+    }
+    var docJson = Text.new()
+    always {
+        docJson.free()
+    }
+    let _1 = docJson.add("{\"id\":\"")
+    let _2 = appendJsonEscaped(idT.asStr(), edit docJson)
+    let _3 = docJson.add("\",\"url\":\"")
+    let _4 = appendJsonEscaped(url, edit docJson)
+    let _5 = docJson.add("\",\"title\":\"")
+    let _6 = appendJsonEscaped(title, edit docJson)
+    let _7 = docJson.add("\",\"text\":\"")
+    let _8 = appendJsonEscaped(cleanText, edit docJson)
+    let _9 = docJson.add("\"}")
+    if !dbSetValue(dbPath, "kb_docs", idT.asStr(), docJson.asStr(), 1) {
+        return false
+    }
+    var idx = dbGetValue(dbPath, "kb_meta", "docs_index", "")
+    var nextIdx = appendUniqueIndexKey(idx.asStr(), idT.asStr())
+    always {
+        idx.free()
+        nextIdx.free()
+    }
+    return dbSetValue(dbPath, "kb_meta", "docs_index", nextIdx.asStr(), 1)
+}
+
+/// Lists all indexed Knowledge Base documents from SQLite as JSON `{"ok":true,"docs":[...]}`.
+func listKbDocsJson(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var idx = dbGetValue(dbPath, "kb_meta", "docs_index", "")
+    let bs = Bytes.new()
+    always {
+        idx.free()
+        bs.free()
+    }
+    bs.addStr(idx.asStr())
+    var out = Text.new()
+    let _1 = out.add("{\"ok\":true,\"docs\":[")
+    let n = bs.len()
+    var start: i64 = 0
+    var count: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var idBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = idBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                var docRaw = dbGetValue(dbPath, "kb_docs", idBuf.asStr(), "")
+                let docS = docRaw.asStr()
+                if jsonValidate(docS) == 1 {
+                    if count > 0 {
+                        let _cm = out.add(",")
+                    }
+                    let _d = out.add(docS)
+                    count = count + 1
+                }
+                docRaw.free()
+                idBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let _2 = out.add("]}")
+    return out
+}
+
+/// Runs an Okapi BM25 query across all documents stored in SQLite KB (`std.net.websearch`).
+func searchKbBm25(dbPath: str, query: str, topK: i64) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var out = Text.new()
+    let kTop = clampScore(topK, 20)
+    let bmIdx = searchIndexOpen("mulk_kb")
+    if bmIdx < 0 {
+        let _e = out.add("{\"ok\":false,\"error\":\"failed to open BM25 index\",\"hits\":[]}")
+        return out
+    }
+    always {
+        let _cl = searchIndexClose(bmIdx)
+    }
+    var idxStr = dbGetValue(dbPath, "kb_meta", "docs_index", "")
+    let bs = Bytes.new()
+    always {
+        idxStr.free()
+        bs.free()
+    }
+    bs.addStr(idxStr.asStr())
+    let n = bs.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var idBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = idBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                var docRaw = dbGetValue(dbPath, "kb_docs", idBuf.asStr(), "")
+                let docS = docRaw.asStr()
+                if strLen(docS) > 0 {
+                    let title = jsonGetStr(docS, "title")
+                    let url = jsonGetStr(docS, "url")
+                    let txt = jsonGetStr(docS, "text")
+                    let _add = searchIndexAdd(bmIdx, idBuf.asStr(), url, title, txt)
+                }
+                docRaw.free()
+                idBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let resJson = searchQueryJson(bmIdx, query, kTop)
+    let _r = out.add(resJson)
+    return out
+}
+
+/// Splits `arg` on the first `=` into key and value, saving into SQLite `memory`.
+func execMemorySave(dbPath: str, arg: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(arg)
+    let n = bs.len()
+    var eqPos: i64 = -1
+    var i: i64 = 0
+    while i < n {
+        if bs.get(i) == 61 {
+            eqPos = i
+            break
+        }
+        i = i + 1
+    }
+    var out = Text.new()
+    if eqPos <= 0 {
+        let _e = out.add("error: memory_save expects key=value")
+        return out
+    }
+    var kRaw = Text.new()
+    var vRaw = Text.new()
+    always {
+        kRaw.free()
+        vRaw.free()
+    }
+    var k: i64 = 0
+    while k < eqPos {
+        let _1 = kRaw.addByte(bs.get(k))
+        k = k + 1
+    }
+    k = eqPos + 1
+    while k < n {
+        let _2 = vRaw.addByte(bs.get(k))
+        k = k + 1
+    }
+    var keyT = trimAscii(kRaw.asStr())
+    always {
+        keyT.free()
+    }
+    if saveMemoryEntry(dbPath, keyT.asStr(), vRaw.asStr()) {
+        let _ok1 = out.add("saved memory key '")
+        let _ok2 = out.add(keyT.asStr())
+        let _ok3 = out.add("'")
+    } else {
+        let _err = out.add("error: failed to save memory")
+    }
+    return out
+}
+
+/// Searches all indexed KB documents using zero-heap cosine similarity (`std.db.vector`) and persists an `MVEC1` snapshot.
+func searchKbVector(dbPath: str, query: str, topK: i64) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var out = Text.new()
+    let kTop = clampScore(topK, 20)
+    let col = vecOpen("mulk_kb_vec", 4, "cosine")
+    if col < 0 {
+        let _e = out.add("{\"ok\":false,\"error\":\"failed to open VectorDB\",\"results\":[]}")
+        return out
+    }
+    always {
+        let _cl = vecClose(col)
+    }
+    var idxStr = dbGetValue(dbPath, "kb_meta", "docs_index", "")
+    let bs = Bytes.new()
+    always {
+        idxStr.free()
+        bs.free()
+    }
+    bs.addStr(idxStr.asStr())
+    let n = bs.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var idBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = idBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                var docRaw = dbGetValue(dbPath, "kb_docs", idBuf.asStr(), "")
+                let docS = docRaw.asStr()
+                if strLen(docS) > 0 {
+                    let title = jsonGetStr(docS, "title")
+                    let txt = jsonGetStr(docS, "text")
+                    var comb = Text.new()
+                    let _c1 = comb.add(title)
+                    let _c2 = comb.add(" ")
+                    let _c3 = comb.add(txt)
+                    let emb = embedText4D(comb.asStr())
+                    var csv = vec4ToCsv(emb)
+                    let _up = vecUpsert(col, idBuf.asStr(), csv.asStr(), docS)
+                    csv.free()
+                    comb.free()
+                }
+                docRaw.free()
+                idBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if strStartsWith(dbPath, "data/") {
+        let _snap = vecSaveSnapshot(col, "data/agent_vectors.mvec1")
+    }
+    let qEmb = embedText4D(query)
+    var qCsv = vec4ToCsv(qEmb)
+    always {
+        qCsv.free()
+    }
+    let res = vecHttpSearchJson(col, qCsv.asStr(), kTop, "", "")
+    let _r = out.add(res)
+    return out
+}
+
+/// Runs Hybrid RAG search combining Okapi BM25 (`std.net.websearch`) and Cosine VectorDB (`std.db.vector`).
+func searchKbHybrid(dbPath: str, query: str, topK: i64) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var bm = searchKbBm25(dbPath, query, topK)
+    var vc = searchKbVector(dbPath, query, topK)
+    always {
+        bm.free()
+        vc.free()
+    }
+    var out = Text.new()
+    let _1 = out.add("{\"ok\":true,\"mode\":\"hybrid_bm25_cosine\",\"query\":\"")
+    let _2 = appendJsonEscaped(query, edit out)
+    let _3 = out.add("\",\"bm25\":")
+    let _4 = out.add(bm.asStr())
+    let _5 = out.add(",\"vector\":")
+    let _6 = out.add(vc.asStr())
+    let _7 = out.add("}")
+    return out
+}
+
+/// Derives a fixed 32-byte ChaCha20-Poly1305 vault key tied to `dbPath` (`memory: heap`, `allow: []`).
+func deriveVaultKeyHex(dbPath: str) -> str
+    memory: heap
+    allow: []
+{
+    var seed = Text.new()
+    always {
+        seed.free()
+    }
+    let _1 = seed.add("mulk-aead-vault-v1|")
+    let _2 = seed.add(dbPath)
+    return sha256Hex(seed.asStr())
+}
+
+/// Seals `secretValue` under RFC 8439 ChaCha20-Poly1305 AEAD and stores `{nonce, sealed}` in SQLite `vault`.
+func saveVaultSecret(dbPath: str, key: str, secretValue: str) -> bool
+    memory: heap
+    allow: [fs, clock]
+{
+    var kT = trimAscii(key)
+    always {
+        kT.free()
+    }
+    if strLen(kT.asStr()) == 0 || strLen(secretValue) == 0 {
+        return false
+    }
+    let vKey = deriveVaultKeyHex(dbPath)
+    let nonce = muidNewTyped("nv")
+    let sealedHex = sealVaultEntry(vKey, nonce, secretValue)
+    var recJson = Text.new()
+    always {
+        recJson.free()
+    }
+    let _1 = recJson.add("{\"nonce\":\"")
+    let _2 = appendJsonEscaped(nonce, edit recJson)
+    let _3 = recJson.add("\",\"sealed\":\"")
+    let _4 = appendJsonEscaped(sealedHex, edit recJson)
+    let _5 = recJson.add("\"}")
+    return dbSetValue(dbPath, "vault", kT.asStr(), recJson.asStr(), 1)
+}
+
+/// Verifies `candidateValue` against the ChaCha20-Poly1305 sealed entry in SQLite `vault` in constant time.
+func verifyVaultSecret(dbPath: str, key: str, candidateValue: str) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var kT = trimAscii(key)
+    always {
+        kT.free()
+    }
+    if strLen(kT.asStr()) == 0 {
+        return false
+    }
+    var raw = dbGetValue(dbPath, "vault", kT.asStr(), "")
+    always {
+        raw.free()
+    }
+    let rs = raw.asStr()
+    if jsonValidate(rs) != 1 {
+        return false
+    }
+    let nonce = jsonGetStr(rs, "nonce")
+    let sealedHex = jsonGetStr(rs, "sealed")
+    if strLen(nonce) == 0 || strLen(sealedHex) == 0 {
+        return false
+    }
+    let vKey = deriveVaultKeyHex(dbPath)
+    return verifyVaultEntry(vKey, nonce, sealedHex, candidateValue)
+}
+
+/// Splits `key=value` and seals a secret into the ChaCha20-Poly1305 AEAD SQLite vault.
+func execVaultTool(dbPath: str, arg: str, verifyOnly: bool) -> TextBuf
+    memory: heap
+    allow: [fs, clock]
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(arg)
+    let n = bs.len()
+    var eqPos: i64 = -1
+    var i: i64 = 0
+    while i < n {
+        if bs.get(i) == 61 {
+            eqPos = i
+            break
+        }
+        i = i + 1
+    }
+    var out = Text.new()
+    if eqPos <= 0 {
+        let _e = out.add("error: vault tool expects key=value")
+        return out
+    }
+    var kRaw = Text.new()
+    var vRaw = Text.new()
+    always {
+        kRaw.free()
+        vRaw.free()
+    }
+    var k: i64 = 0
+    while k < eqPos {
+        let _1 = kRaw.addByte(bs.get(k))
+        k = k + 1
+    }
+    k = eqPos + 1
+    while k < n {
+        let _2 = vRaw.addByte(bs.get(k))
+        k = k + 1
+    }
+    var keyT = trimAscii(kRaw.asStr())
+    always {
+        keyT.free()
+    }
+    if verifyOnly {
+        if verifyVaultSecret(dbPath, keyT.asStr(), vRaw.asStr()) {
+            let _ok = out.add("vault_verified=true (constant-time AEAD tag match)")
+        } else {
+            let _no = out.add("vault_verified=false")
+        }
+        return out
+    }
+    if saveVaultSecret(dbPath, keyT.asStr(), vRaw.asStr()) {
+        let _s1 = out.add("sealed secret '")
+        let _s2 = out.add(keyT.asStr())
+        let _s3 = out.add("' with ChaCha20-Poly1305 AEAD")
+    } else {
+        let _err = out.add("error: failed to seal vault secret")
+    }
+    return out
+}
+
+/// Parses `title|text` (or `id|title|text`) for `TOOL:kb_add` and stores into SQLite + BM25 KB.
+func execKbAddTool(dbPath: str, arg: str) -> TextBuf
+    memory: heap
+    allow: [fs, clock]
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(arg)
+    let n = bs.len()
+    var sep: i64 = -1
+    var i: i64 = 0
+    while i < n {
+        if bs.get(i) == 124 {
+            sep = i
+            break
+        }
+        i = i + 1
+    }
+    var out = Text.new()
+    if sep <= 0 {
+        let _e = out.add("error: kb_add expects title|text")
+        return out
+    }
+    var tRaw = Text.new()
+    var bRaw = Text.new()
+    always {
+        tRaw.free()
+        bRaw.free()
+    }
+    var k: i64 = 0
+    while k < sep {
+        let _1 = tRaw.addByte(bs.get(k))
+        k = k + 1
+    }
+    k = sep + 1
+    while k < n {
+        let _2 = bRaw.addByte(bs.get(k))
+        k = k + 1
+    }
+    let docId = muidNewTyped("kb")
+    if addKbDocument(dbPath, docId, "local://agent", tRaw.asStr(), bRaw.asStr()) {
+        let _1 = out.add("indexed KB doc ")
+        let _2 = out.add(docId)
+    } else {
+        let _e = out.add("error: failed to index KB doc")
+    }
+    return out
+}
+
+/// Executes a strongly-typed `ToolKind` using `match` dispatch.
+func executeAgentTool(dbPath: str, toolName: str, arg: str) -> TextBuf
+    memory: heap
+    allow: [net, fs, env, clock]
+{
+    var out = Text.new()
+    let kind = classifyTool(toolName)
+    match kind { Calc => {
+        var r = evalSafeArithmetic(arg)
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } Time => {
+        let nowMs = unixMs()
+        let _1 = out.add("unix_ms=")
+        let _2 = out.addInt(nowMs)
+        return out
+    } MemorySave => {
+        var r = execMemorySave(dbPath, arg)
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } MemoryGet => {
+        var r = dbGetValue(dbPath, "memory", arg, "(not found)")
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } MemoryList => {
+        var r = listMemoryJson(dbPath)
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } KbAdd => {
+        var r = execKbAddTool(dbPath, arg)
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } KbSearch => {
+        var r = searchKbBm25(dbPath, arg, 5)
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } VectorSearch => {
+        var r = searchKbVector(dbPath, arg, 5)
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } VaultSeal => {
+        var r = execVaultTool(dbPath, arg, false)
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } VaultVerify => {
+        var r = execVaultTool(dbPath, arg, true)
+        always {
+            r.free()
+        }
+        let _1 = out.add(r.asStr())
+        return out
+    } WebFetch => {
+        if webIsUnsafeUrlTarget(arg) {
+            let _blk = out.add("blocked: target URL is local/private/unsafe")
+            return out
+        }
+        let html = webFetch(arg)
+        let st = webFetchStatus()
+        if st < 200 || st >= 400 || strLen(html) == 0 {
+            let _e1 = out.add("web_fetch status=")
+            let _e2 = out.addInt(st)
+            return out
+        }
+        let title = webExtractTitle(html)
+        let text = webHtmlToText(html)
+        var excerpt = Text.new()
+        always {
+            excerpt.free()
+        }
+        let bs = Bytes.new()
+        always {
+            bs.free()
+        }
+        bs.addStr(text)
+        var maxBytes = bs.len()
+        if maxBytes > 1200 {
+            maxBytes = 1200
+        }
+        var k: i64 = 0
+        while k < maxBytes {
+            let _b = excerpt.addByte(bs.get(k))
+            k = k + 1
+        }
+        let docId = muidNewTyped("web")
+        let _idxOk = addKbDocument(dbPath, docId, arg, title, excerpt.asStr())
+        let _1 = out.add("title=")
+        let _2 = out.add(title)
+        let _3 = out.add(" | kb_doc=")
+        let _4 = out.add(docId)
+        let _5 = out.add(" | excerpt=")
+        let _6 = out.add(excerpt.asStr())
+        return out
+    } Models => {
+        var mJson = fetchLiveFreeModels(arg, 0, 8)
+        always {
+            mJson.free()
+        }
+        let _1 = out.add(mJson.asStr())
+        return out
+    } CryptoHash => {
+        let digest = sha256Hex(arg)
+        let sha3 = computeSha3Hex(arg)
+        let _1 = out.add("sha256=")
+        let _2 = out.add(digest)
+        let _3 = out.add(" sha3_256=")
+        let _4 = out.add(sha3)
+        return out
+    } PqVerify => {
+        let katOk = runZeroHeapPqSelfTests()
+        let res = attestPayloadPostQuantum(arg)
+        let _1 = out.add("fips_kat_ok=")
+        if katOk {
+            let _kt = out.add("true")
+        } else {
+            let _kf = out.add("false")
+        }
+        if res.ok {
+            let att: PqAttestation = res.value
+            let _2 = out.add(" pq_attestation_ok=")
+            if att.ok {
+                let _at = out.add("true")
+            } else {
+                let _af = out.add("false")
+            }
+            let _3 = out.add(" mlkem768_ct=")
+            let _4 = out.addInt(att.kemCtBytes)
+            let _5 = out.add(" mldsa65_sig=")
+            let _6 = out.addInt(att.dsaSigBytes)
+        }
+        return out
+    } Unknown => {
+        let _unk1 = out.add("unknown tool '")
+        let _unk2 = out.add(toolName)
+        let _unk3 = out.add("'")
+        return out
+    } }
+    return out
+}
+
+/// Normalizes a session identifier (`"default"` if empty).
+func normalizeSessionId(sessionId: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var sidT = trimAscii(sessionId)
+    if strLen(sidT.asStr()) > 0 {
+        return sidT
+    }
+    sidT.free()
+    var out = Text.new()
+    let _1 = out.add("default")
+    return out
+}
+
+/// Loads persisted conversation turns JSON array for `sessionId` (or `"[]"` if empty).
+func getSessionMessagesJson(dbPath: str, sessionId: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var sidBuf = normalizeSessionId(sessionId)
+    always {
+        sidBuf.free()
+    }
+    var raw = dbGetValue(dbPath, "sessions", sidBuf.asStr(), "[]")
+    if jsonValidate(raw.asStr()) == 1 && strStartsWith(raw.asStr(), "[") {
+        return raw
+    }
+    raw.free()
+    var empty = Text.new()
+    let _1 = empty.add("[]")
+    return empty
+}
+
+/// Appends a `(userPrompt, assistantReply)` turn to SQLite session history, keeping the newest 6 messages bounded.
+func appendSessionHistory(dbPath: str, sessionId: str, userPrompt: str, assistantReply: str) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var sidBuf = normalizeSessionId(sessionId)
+    always {
+        sidBuf.free()
+    }
+    var existing = getSessionMessagesJson(dbPath, sidBuf.asStr())
+    always {
+        existing.free()
+    }
+    // Collect up to last 4 existing message objects so total stays compact
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(existing.asStr())
+    let n = bs.len()
+    var pos: i64 = 0
+    while pos < n && bs.get(pos) != 91 {
+        pos = pos + 1
+    }
+    if pos < n {
+        pos = pos + 1
+    }
+    let starts: List<i64> = List.new()
+    always {
+        starts.free()
+    }
+    let ends: List<i64> = List.new()
+    always {
+        ends.free()
+    }
+    while pos < n {
+        let b = bs.get(pos)
+        if b == 93 {
+            break
+        }
+        if b == 123 {
+            let os = pos
+            var depth: i64 = 0
+            var inStr = false
+            var esc = false
+            while pos < n {
+                let c = bs.get(pos)
+                if inStr {
+                    if esc {
+                        esc = false
+                    } else {
+                        if c == 92 {
+                            esc = true
+                        } else {
+                            if c == 34 {
+                                inStr = false
+                            }
+                        }
+                    }
+                } else {
+                    if c == 34 {
+                        inStr = true
+                    } else {
+                        if c == 123 {
+                            depth = depth + 1
+                        } else {
+                            if c == 125 {
+                                depth = depth - 1
+                                if depth == 0 {
+                                    pos = pos + 1
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = pos + 1
+            }
+            let _a1 = starts.add(os)
+            let _a2 = ends.add(pos)
+        } else {
+            pos = pos + 1
+        }
+    }
+    var nextJson = Text.new()
+    always {
+        nextJson.free()
+    }
+    let _1 = nextJson.add("[")
+    let totalOld = starts.len()
+    var keepFrom: i64 = 0
+    if totalOld > 4 {
+        keepFrom = totalOld - 4
+    }
+    var emitted: i64 = 0
+    var idx = keepFrom
+    while idx < totalOld {
+        let s0 = starts.get(idx)
+        let e0 = ends.get(idx)
+        if e0 - s0 <= 4096 {
+            if emitted > 0 {
+                let _cm = nextJson.add(",")
+            }
+            var k = s0
+            while k < e0 {
+                let _b = nextJson.addByte(bs.get(k))
+                k = k + 1
+            }
+            emitted = emitted + 1
+        }
+        idx = idx + 1
+    }
+    if emitted > 0 {
+        let _cm2 = nextJson.add(",")
+    }
+    let _u = appendChatMessageJson("user", userPrompt, edit nextJson)
+    let _cm3 = nextJson.add(",")
+    let _a = appendChatMessageJson("assistant", assistantReply, edit nextJson)
+    let _end = nextJson.add("]")
+    return dbSetValue(dbPath, "sessions", sidBuf.asStr(), nextJson.asStr(), 1)
+}
+
+/// Clears saved conversation history for `sessionId`.
+func clearSessionHistory(dbPath: str, sessionId: str) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var sidBuf = normalizeSessionId(sessionId)
+    always {
+        sidBuf.free()
+    }
+    return dbSetValue(dbPath, "sessions", sidBuf.asStr(), "[]", 0)
+}
+
+/// Records an audit receipt (including SHA-256, FIPS 202 SHA3-256, SLA score, and Post-Quantum attestation status) in SQLite.
+func recordRunReceipt(dbPath: str, runId: str, modelId: str, tokens: i64, latencyMs: i64, slaScore: i64, shaDigest: str, sha3Digest: str, pqAttested: bool, dsaSigBytes: i64, scitt: str) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var rJson = Text.new()
+    always {
+        rJson.free()
+    }
+    let _1 = rJson.add("{\"id\":\"")
+    let _2 = appendJsonEscaped(runId, edit rJson)
+    let _3 = rJson.add("\",\"model\":\"")
+    let _4 = appendJsonEscaped(modelId, edit rJson)
+    let _5 = rJson.add("\",\"total_tokens\":")
+    let _6 = rJson.addInt(tokens)
+    let _7 = rJson.add(",\"latency_ms\":")
+    let _8 = rJson.addInt(latencyMs)
+    let _s1 = rJson.add(",\"sla_score\":")
+    let _s2 = rJson.addInt(slaScore)
+    let _9 = rJson.add(",\"sha256\":\"")
+    let _10 = appendJsonEscaped(shaDigest, edit rJson)
+    let _h3a = rJson.add("\",\"sha3_256\":\"")
+    let _h3b = appendJsonEscaped(sha3Digest, edit rJson)
+    let _pq1 = rJson.add("\",\"pq_attested\":")
+    if pqAttested {
+        let _pt = rJson.add("true")
+    } else {
+        let _pf = rJson.add("false")
+    }
+    let _pq2 = rJson.add(",\"mldsa65_sig_bytes\":")
+    let _pq3 = rJson.addInt(dsaSigBytes)
+    let _11 = rJson.add(",\"scitt_receipt\":\"")
+    let _12 = appendJsonEscaped(scitt, edit rJson)
+    let _13 = rJson.add("\"}")
+    if !dbSetValue(dbPath, "runs", runId, rJson.asStr(), tokens) {
+        return false
+    }
+    var idx = dbGetValue(dbPath, "runs_meta", "recent_ids", "")
+    var nextIdx = appendUniqueIndexKey(idx.asStr(), runId)
+    always {
+        idx.free()
+        nextIdx.free()
+    }
+    return dbSetValue(dbPath, "runs_meta", "recent_ids", nextIdx.asStr(), 1)
+}
+
+/// Lists recent cryptographic audit receipts for agent runs as JSON `{"ok":true,"runs":[...]}`.
+func listRunReceiptsJson(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var idx = dbGetValue(dbPath, "runs_meta", "recent_ids", "")
+    let bs = Bytes.new()
+    always {
+        idx.free()
+        bs.free()
+    }
+    bs.addStr(idx.asStr())
+    var out = Text.new()
+    let _1 = out.add("{\"ok\":true,\"runs\":[")
+    let n = bs.len()
+    var start: i64 = 0
+    var count: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var idBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = idBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                var runRaw = dbGetValue(dbPath, "runs", idBuf.asStr(), "")
+                if jsonValidate(runRaw.asStr()) == 1 {
+                    if count > 0 {
+                        let _cm = out.add(",")
+                    }
+                    let _r = out.add(runRaw.asStr())
+                    count = count + 1
+                }
+                runRaw.free()
+                idBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let _2 = out.add("]}")
+    return out
+}
+
+/// Builds the full system prompt describing all 10 local tools and strict free-only policy.
+func buildAgentSystemPrompt(customSystem: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var out = Text.new()
+    if strLen(customSystem) > 0 {
+        let _c1 = out.add(customSystem)
+        let _c2 = out.add("\n\n")
+    } else {
+        let _d = out.add("You are MulkAgent, a concise, accurate, zero-trust AI engineering assistant running strictly on free-tier OpenRouter models.\n\n")
+    }
+    let _t1 = out.add("You have local tools available. To invoke tools, output plain lines starting with TOOL:<name>|<arg> (never wrap in <tool_call> XML tags or markdown backticks) and wait for TOOL_OBSERVATION:\n")
+    let _t2 = out.add("- `TOOL:calc|<expr>` (checked 64-bit integer arithmetic with +, -, *, /, %, parentheses)\n")
+    let _t3 = out.add("- `TOOL:time|now` (current UTC Unix timestamp in ms)\n")
+    let _t4 = out.add("- `TOOL:memory_save|key=value` (save persistent note to SQLite)\n")
+    let _t5 = out.add("- `TOOL:memory_get|key` (read persistent note from SQLite)\n")
+    let _t6 = out.add("- `TOOL:memory_list|all` (list saved memory entries)\n")
+    let _t7 = out.add("- `TOOL:kb_add|title|text` (index note into SQLite + Okapi BM25 knowledge base)\n")
+    let _t8 = out.add("- `TOOL:kb_search|query` (search local Okapi BM25 knowledge base)\n")
+    let _tv = out.add("- `TOOL:vector_search|query` (search cosine VectorDB knowledge base)\n")
+    let _vs = out.add("- `TOOL:vault_seal|key=secret` (seal secret with ChaCha20-Poly1305 AEAD)\n")
+    let _vv = out.add("- `TOOL:vault_verify|key=candidate` (constant-time AEAD secret verification)\n")
+    let _t9 = out.add("- `TOOL:web_fetch|https://...` (SSRF-guarded public page fetch + auto-index into KB)\n")
+    let _t10 = out.add("- `TOOL:models|query` (search strictly-free live OpenRouter models)\n")
+    let _t11 = out.add("- `TOOL:hash|text` (compute SHA-256 + FIPS 202 SHA3-256 digests)\n")
+    let _t12 = out.add("- `TOOL:pq_verify|payload` (run NIST FIPS 202/203/204 Post-Quantum self-tests & ML-DSA-65 attestation)\n")
+    let _t13 = out.add("When you have enough information, answer the user directly without any `TOOL:` line.")
+    return out
+}
+
+/// Executes one parsed `TOOL:<name>|<arg>` directive at `cursor`, appending trace & observation; returns `true` if a valid tool ran.
+func runNextToolInReply(dbPath: str, replyText: str, stepNum: i64, edit cursor: i64, edit traceArr: TextBuf, edit traceCount: i64, edit obsMsg: TextBuf) -> bool
+    memory: heap
+    allow: [net, fs, env, clock]
+{
+    var directive = extractNextToolDirective(replyText, edit cursor)
+    always {
+        directive.free()
+    }
+    let dirStr = directive.asStr()
+    if strLen(dirStr) == 0 || !strContains(dirStr, "|") {
+        return false
+    }
+    var tName = toolDirectiveName(dirStr)
+    var tArg = toolDirectiveArg(dirStr)
+    always {
+        tName.free()
+        tArg.free()
+    }
+    let tn = tName.asStr()
+    if strLen(tn) == 0 || strEq(tn, "<name>") {
+        return false
+    }
+    var obs = executeAgentTool(dbPath, tn, tArg.asStr())
+    always {
+        obs.free()
+    }
+    if traceCount > 0 {
+        let _tc = traceArr.add(",")
+    }
+    let _s1 = traceArr.add("{\"step\":")
+    let _s2 = traceArr.addInt(stepNum)
+    let _s3 = traceArr.add(",\"tool\":\"")
+    let _s4 = appendJsonEscaped(tn, edit traceArr)
+    let _s5 = traceArr.add("\",\"arg\":\"")
+    let _s6 = appendJsonEscaped(tArg.asStr(), edit traceArr)
+    let _s7 = traceArr.add("\",\"observation\":\"")
+    let _s8 = appendJsonEscaped(obs.asStr(), edit traceArr)
+    let _s9 = traceArr.add("\"}")
+    traceCount = traceCount + 1
+    let _om1 = obsMsg.add("TOOL_OBSERVATION (")
+    let _om2 = obsMsg.add(tn)
+    let _om3 = obsMsg.add("): ")
+    let _om4 = obsMsg.add(obs.asStr())
+    let _om5 = obsMsg.add("\n")
+    return true
+}
+
+/// Executes a single OpenRouter reasoning/tool step (supporting multiple tool calls per reply); returns `0`=final answer, `1`=tools executed, `-1`=API error.
+func runSingleAgentStep(dbPath: str, modelId: str, temp: i64, toks: i64, stepNum: i64, edit messages: TextBuf, edit traceArr: TextBuf, edit traceCount: i64, edit totalTokens: i64, edit finalReply: TextBuf, edit errorMsg: TextBuf) -> i64
+    memory: heap
+    allow: [net, fs, env, clock]
+{
+    var msgPayload = Text.new()
+    always {
+        msgPayload.free()
+    }
+    let _mp1 = msgPayload.add(messages.asStr())
+    let _mp2 = msgPayload.add("]")
+    var resp = callOpenRouterChat(modelId, msgPayload.asStr(), temp, toks)
+    always {
+        resp.free()
+    }
+    let respStr = resp.asStr()
+    let apiErr = extractOpenRouterError(respStr)
+    if strLen(apiErr) > 0 {
+        let _ee = errorMsg.add(apiErr)
+        return -1
+    }
+    let stepTokens = extractOpenRouterTotalTokens(respStr)
+    totalTokens = totalTokens + stepTokens
+    let replyText = extractOpenRouterReply(respStr)
+    if strLen(replyText) == 0 {
+        let _empty = errorMsg.add("empty response from OpenRouter model")
+        return -1
+    }
+    var obsMsg = Text.new()
+    always {
+        obsMsg.free()
+    }
+    var cursor: i64 = 0
+    var toolsRan: i64 = 0
+    var callIdx: i64 = 0
+    let replyLen = strLen(replyText)
+    while callIdx < 4 && cursor < replyLen {
+        if runNextToolInReply(dbPath, replyText, stepNum, edit cursor, edit traceArr, edit traceCount, edit obsMsg) {
+            toolsRan = toolsRan + 1
+        }
+        callIdx = callIdx + 1
+    }
+    if toolsRan == 0 {
+        let _fr = finalReply.add(replyText)
+        return 0
+    }
+    let _omEnd = obsMsg.add("Now continue or provide the final answer without any TOOL: tag.")
+    let _ma1 = messages.add(",")
+    let _ma2 = appendChatMessageJson("assistant", replyText, edit messages)
+    let _ma3 = messages.add(",")
+    let _ma4 = appendChatMessageJson("user", obsMsg.asStr(), edit messages)
+    return 1
+}
+
+/// Appends persisted session message objects (stripping outer `[` and `]`) into `messages`.
+func appendPriorSessionMessages(historyJson: str, edit messages: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let bs = Bytes.new()
+    always {
+        bs.free()
+    }
+    bs.addStr(historyJson)
+    let n = bs.len()
+    var lo: i64 = 0
+    while lo < n && bs.get(lo) != 91 {
+        lo = lo + 1
+    }
+    if lo < n {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && bs.get(hi - 1) != 93 {
+        hi = hi - 1
+    }
+    if hi > lo {
+        hi = hi - 1
+    }
+    var hasInner = false
+    var k = lo
+    while k < hi {
+        let c = bs.get(k)
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            hasInner = true
+            break
+        }
+        k = k + 1
+    }
+    if !hasInner {
+        return 0
+    }
+    let _cm = messages.add(",")
+    var i = lo
+    while i < hi {
+        let _b = messages.addByte(bs.get(i))
+        i = i + 1
+    }
+    return 1
+}
+
+/// Attempts to switch `usedModel` to an alternative strictly-free model on step-0 failure.
+func trySwitchFallbackFree(edit usedModel: TextBuf, edit fallbackFrom: TextBuf, edit errorMsg: TextBuf, edit traceArr: TextBuf, edit traceCount: i64) -> bool
+    memory: heap
+    allow: [net, env]
+{
+    var fbModel = pickFallbackFreeModel(usedModel.asStr())
+    always {
+        fbModel.free()
+    }
+    if !strEq(fbModel.asStr(), usedModel.asStr()) && isStrictlyFreeModelId(fbModel.asStr()) {
+        let _ff = fallbackFrom.add(usedModel.asStr())
+        usedModel.clear()
+        let _nu = usedModel.add(fbModel.asStr())
+        errorMsg.clear()
+        if traceCount > 0 {
+            let _tc = traceArr.add(",")
+        }
+        let _fb1 = traceArr.add("{\"step\":1,\"tool\":\"free_fallback\",\"arg\":\"")
+        let _fb2 = appendJsonEscaped(fallbackFrom.asStr(), edit traceArr)
+        let _fb3 = traceArr.add("\",\"observation\":\"switched to free model ")
+        let _fb4 = appendJsonEscaped(usedModel.asStr(), edit traceArr)
+        let _fb5 = traceArr.add("\"}")
+        traceCount = traceCount + 1
+        return true
+    }
+    return false
+}
+
+/// Runs the multi-step OpenRouter agent loop with strict free-only guard, session history, auto-fallback, and MUID/SHA-256/SCITT audit receipts.
+func runAgentTurn(dbPath: str, sessionId: str, requestedModel: str, customSystem: str, userPrompt: str, tempMilli: i64, maxTokens: i64, maxSteps: i64, autoFallback: bool) -> TextBuf
+    memory: heap
+    allow: [net, fs, env, clock]
+{
+    var out = Text.new()
+    if !isSafePromptText(userPrompt) {
+        let _e = out.add("{\"ok\":false,\"strict_free_only\":true,\"error\":\"prompt must be 1..3800 bytes\"}")
+        return out
+    }
+    var activeM = getActiveModel(dbPath)
+    always {
+        activeM.free()
+    }
+    var modelBuf = Text.new()
+    always {
+        modelBuf.free()
+    }
+    if strLen(requestedModel) > 0 {
+        if !isStrictlyFreeModelId(requestedModel) {
+            let _em = out.add("{\"ok\":false,\"strict_free_only\":true,\"error\":\"blocked: paid models are strictly forbidden; only 'openrouter/free' or ':free' models are permitted\"}")
+            return out
+        }
+        let _m1 = modelBuf.add(requestedModel)
+    } else {
+        let _m2 = modelBuf.add(activeM.asStr())
+    }
+    let tStart = monotonicNs()
+    let stepCap = clampAgentSteps(maxSteps)
+    let temp = clampTemperatureMilli(tempMilli)
+    let toks = clampMaxTokens(maxTokens)
+    var sysPrompt = buildAgentSystemPrompt(customSystem)
+    always {
+        sysPrompt.free()
+    }
+    var priorHist = getSessionMessagesJson(dbPath, sessionId)
+    always {
+        priorHist.free()
+    }
+    var messages = Text.new()
+    always {
+        messages.free()
+    }
+    let _ms0 = messages.add("[")
+    let _ms1 = appendChatMessageJson("system", sysPrompt.asStr(), edit messages)
+    let _msHist = appendPriorSessionMessages(priorHist.asStr(), edit messages)
+    let _ms2 = messages.add(",")
+    let _ms3 = appendChatMessageJson("user", userPrompt, edit messages)
+    var traceArr = Text.new()
+    always {
+        traceArr.free()
+    }
+    let _tr0 = traceArr.add("[")
+    var traceCount: i64 = 0
+    var totalTokens: i64 = 0
+    var finalReply = Text.new()
+    always {
+        finalReply.free()
+    }
+    var errorMsg = Text.new()
+    always {
+        errorMsg.free()
+    }
+    var usedModel = Text.new()
+    always {
+        usedModel.free()
+    }
+    let _um0 = usedModel.add(modelBuf.asStr())
+    var fallbackFrom = Text.new()
+    always {
+        fallbackFrom.free()
+    }
+    var fallbackUsed = false
+    var step: i64 = 0
+    var finished = false
+    while step < stepCap && !finished {
+        let status = runSingleAgentStep(dbPath, usedModel.asStr(), temp, toks, step + 1, edit messages, edit traceArr, edit traceCount, edit totalTokens, edit finalReply, edit errorMsg)
+        if status < 0 && autoFallback && !fallbackUsed && step == 0 {
+            if trySwitchFallbackFree(edit usedModel, edit fallbackFrom, edit errorMsg, edit traceArr, edit traceCount) {
+                fallbackUsed = true
+                continue
+            }
+        }
+        if status <= 0 {
+            finished = true
+        }
+        step = step + 1
+    }
+    if !finished && strLen(finalReply.asStr()) == 0 && strLen(errorMsg.asStr()) == 0 {
+        let _maxNote = finalReply.add("Reached maximum tool steps without a final synthesis.")
+    }
+    let _trEnd = traceArr.add("]")
+    let elapsedNs = monotonicNs() - tStart
+    let elapsedUs = elapsedNs / 1000
+    let elapsedMs = elapsedUs / 1000
+    let slaScore = computeSlaScore(elapsedUs, 15000000)
+    // Record latency sample through lock-free C11 _Atomic SPSC telemetry ring
+    let telRing = ringOpen()
+    if telRing > 0 {
+        let _rp = ringPush(telRing, elapsedUs)
+        let _rv = ringPop(telRing, elapsedUs)
+        let _rc = ringClose(telRing)
+    }
+    if strLen(errorMsg.asStr()) > 0 {
+        let _o1 = out.add("{\"ok\":false,\"strict_free_only\":true,\"model\":\"")
+        let _o2 = appendJsonEscaped(usedModel.asStr(), edit out)
+        let _o3 = out.add("\",\"error\":\"")
+        let _o4 = appendJsonEscaped(errorMsg.asStr(), edit out)
+        let _o5 = out.add("\",\"steps\":")
+        let _o6 = out.add(traceArr.asStr())
+        let _o7 = out.add(",\"latency_ms\":")
+        let _o8 = out.addInt(elapsedMs)
+        let _o9 = out.add(",\"sla_score\":")
+        let _o10 = out.addInt(slaScore)
+        let _o11 = out.add("}")
+        return out
+    }
+    let runId = muidNewTyped("run")
+    var digestPayload = Text.new()
+    always {
+        digestPayload.free()
+    }
+    let _dp1 = digestPayload.add(runId)
+    let _dp2 = digestPayload.add("|")
+    let _dp3 = digestPayload.add(usedModel.asStr())
+    let _dp4 = digestPayload.add("|")
+    let _dp5 = digestPayload.add(userPrompt)
+    let _dp6 = digestPayload.add("|")
+    let _dp7 = digestPayload.add(finalReply.asStr())
+    let shaDigest = sha256Hex(digestPayload.asStr())
+    let sha3Digest = computeSha3Hex(digestPayload.asStr())
+    let scitt = webScittReceipt("/api/chat", shaDigest)
+    var pqAttested = false
+    var kemCtBytes: i64 = 0
+    var dsaSigBytes: i64 = 0
+    let pqRes = attestPayloadPostQuantum(shaDigest)
+    if pqRes.ok {
+        let att: PqAttestation = pqRes.value
+        pqAttested = att.ok
+        kemCtBytes = att.kemCtBytes
+        dsaSigBytes = att.dsaSigBytes
+    }
+    let _savedHist = appendSessionHistory(dbPath, sessionId, userPrompt, finalReply.asStr())
+    let _savedRun = recordRunReceipt(dbPath, runId, usedModel.asStr(), totalTokens, elapsedMs, slaScore, shaDigest, sha3Digest, pqAttested, dsaSigBytes, scitt)
+    let _r1 = out.add("{\"ok\":true,\"strict_free_only\":true,\"run_id\":\"")
+    let _r2 = appendJsonEscaped(runId, edit out)
+    let _r3 = out.add("\",\"model\":\"")
+    let _r4 = appendJsonEscaped(usedModel.asStr(), edit out)
+    let _r5 = out.add("\",\"fallback_used\":")
+    if fallbackUsed {
+        let _ft = out.add("true")
+    } else {
+        let _ff2 = out.add("false")
+    }
+    let _r6 = out.add(",\"fallback_from\":\"")
+    let _r7 = appendJsonEscaped(fallbackFrom.asStr(), edit out)
+    let _r8 = out.add("\",\"reply\":\"")
+    let _r9 = appendJsonEscaped(finalReply.asStr(), edit out)
+    let _r10 = out.add("\",\"steps\":")
+    let _r11 = out.add(traceArr.asStr())
+    let _r12 = out.add(",\"total_tokens\":")
+    let _r13 = out.addInt(totalTokens)
+    let _r14 = out.add(",\"latency_ms\":")
+    let _r15 = out.addInt(elapsedMs)
+    let _r16 = out.add(",\"sla_score\":")
+    let _r17 = out.addInt(slaScore)
+    let _r18 = out.add(",\"sha256\":\"")
+    let _r19 = appendJsonEscaped(shaDigest, edit out)
+    let _r20 = out.add("\",\"sha3_256\":\"")
+    let _r21 = appendJsonEscaped(sha3Digest, edit out)
+    let _r22 = out.add("\",\"pq_attested\":")
+    if pqAttested {
+        let _pt2 = out.add("true")
+    } else {
+        let _pf2 = out.add("false")
+    }
+    let _r23 = out.add(",\"mlkem768_ct_bytes\":")
+    let _r24 = out.addInt(kemCtBytes)
+    let _r25 = out.add(",\"mldsa65_sig_bytes\":")
+    let _r26 = out.addInt(dsaSigBytes)
+    let _r27 = out.add(",\"scitt_receipt\":\"")
+    let _r28 = appendJsonEscaped(scitt, edit out)
+    let _r29 = out.add("\"}")
+    return out
+}
+
+/// Runs a single direct OpenRouter call for `modelId` and writes `{ok, model, reply, error, tokens}` JSON into `dst`.
+func queryFreeModelOnce(modelId: str, userPrompt: str, edit dst: TextBuf) -> i64
+    memory: heap
+    allow: [net, env]
+{
+    if !isStrictlyFreeModelId(modelId) {
+        let _e = dst.add("{\"ok\":false,\"error\":\"blocked: paid model forbidden\"}")
+        return -1
+    }
+    var msgs = Text.new()
+    always {
+        msgs.free()
+    }
+    let _m1 = msgs.add("[")
+    let _m2 = appendChatMessageJson("system", "Answer concisely and accurately.", edit msgs)
+    let _m3 = msgs.add(",")
+    let _m4 = appendChatMessageJson("user", userPrompt, edit msgs)
+    let _m5 = msgs.add("]")
+    var resp = callOpenRouterChat(modelId, msgs.asStr(), 300, 1024)
+    always {
+        resp.free()
+    }
+    let rs = resp.asStr()
+    let err = extractOpenRouterError(rs)
+    if strLen(err) > 0 {
+        let _1 = dst.add("{\"ok\":false,\"model\":\"")
+        let _2 = appendJsonEscaped(modelId, edit dst)
+        let _3 = dst.add("\",\"error\":\"")
+        let _4 = appendJsonEscaped(err, edit dst)
+        let _5 = dst.add("\"}")
+        return -1
+    }
+    let reply = extractOpenRouterReply(rs)
+    let toks = extractOpenRouterTotalTokens(rs)
+    let _1 = dst.add("{\"ok\":true,\"model\":\"")
+    let _2 = appendJsonEscaped(modelId, edit dst)
+    let _3 = dst.add("\",\"reply\":\"")
+    let _4 = appendJsonEscaped(reply, edit dst)
+    let _5 = dst.add("\",\"tokens\":")
+    let _6 = dst.addInt(toks)
+    let _7 = dst.add("}")
+    return toks
+}
+
+/// Runs two strictly-free OpenRouter models concurrently via Mulk `parallel { ... }` and attests the combined output with PQ crypto.
+func runParallelFreeEnsemble(dbPath: str, modelA: str, modelB: str, userPrompt: str) -> TextBuf
+    memory: heap
+    allow: [net, fs, env, clock]
+{
+    var out = Text.new()
+    if !isSafePromptText(userPrompt) {
+        let _e = out.add("{\"ok\":false,\"strict_free_only\":true,\"error\":\"prompt must be 1..3800 bytes\"}")
+        return out
+    }
+    var mA = Text.new()
+    var mB = Text.new()
+    always {
+        mA.free()
+        mB.free()
+    }
+    if strLen(modelA) > 0 {
+        if !isStrictlyFreeModelId(modelA) {
+            let _e = out.add("{\"ok\":false,\"strict_free_only\":true,\"error\":\"blocked: model_a must be openrouter/free or :free\"}")
+            return out
+        }
+        let _a = mA.add(modelA)
+    } else {
+        let _a2 = mA.add("openrouter/free")
+    }
+    if strLen(modelB) > 0 {
+        if !isStrictlyFreeModelId(modelB) {
+            let _e = out.add("{\"ok\":false,\"strict_free_only\":true,\"error\":\"blocked: model_b must be openrouter/free or :free\"}")
+            return out
+        }
+        let _b = mB.add(modelB)
+    } else {
+        var picked = pickFallbackFreeModel(mA.asStr())
+        let _b2 = mB.add(picked.asStr())
+        picked.free()
+    }
+    let t0 = monotonicNs()
+    var resA = Text.new()
+    var resB = Text.new()
+    always {
+        resA.free()
+        resB.free()
+    }
+    let mAStr = mA.asStr()
+    let mBStr = mB.asStr()
+    var rcA: i64 = 0
+    var rcB: i64 = 0
+    var pqKat = false
+    parallel {
+        rcA = queryFreeModelOnce(mAStr, userPrompt, edit resA)
+        rcB = queryFreeModelOnce(mBStr, userPrompt, edit resB)
+        pqKat = runZeroHeapPqSelfTests()
+    }
+    let _rcUse = rcA + rcB
+    let elapsedMs = (monotonicNs() - t0) / 1000000
+    let runId = muidNewTyped("ens")
+    var comb = Text.new()
+    always {
+        comb.free()
+    }
+    let _c1 = comb.add(resA.asStr())
+    let _c2 = comb.add("|")
+    let _c3 = comb.add(resB.asStr())
+    let sha256 = sha256Hex(comb.asStr())
+    let sha3 = computeSha3Hex(comb.asStr())
+    let pqRes = attestPayloadPostQuantum(sha256)
+    var pqOk = false
+    if pqRes.ok {
+        let att: PqAttestation = pqRes.value
+        pqOk = att.ok
+    }
+    let _saved = dbSetValue(dbPath, "runs", runId, comb.asStr(), 1)
+    let _1 = out.add("{\"ok\":true,\"strict_free_only\":true,\"parallel_executed\":true,\"run_id\":\"")
+    let _2 = appendJsonEscaped(runId, edit out)
+    let _3 = out.add("\",\"latency_ms\":")
+    let _4 = out.addInt(elapsedMs)
+    let _5 = out.add(",\"pq_kat_ok\":")
+    if pqKat {
+        let _t = out.add("true")
+    } else {
+        let _f = out.add("false")
+    }
+    let _6 = out.add(",\"pq_attested\":")
+    if pqOk {
+        let _t2 = out.add("true")
+    } else {
+        let _f2 = out.add("false")
+    }
+    let _7 = out.add(",\"sha256\":\"")
+    let _8 = out.add(sha256)
+    let _9 = out.add("\",\"sha3_256\":\"")
+    let _10 = out.add(sha3)
+    let _11 = out.add("\",\"branch_a\":")
+    let _12 = out.add(resA.asStr())
+    let _13 = out.add(",\"branch_b\":")
+    let _14 = out.add(resB.asStr())
+    let _15 = out.add("}")
+    return out
+}

@@ -1,0 +1,255 @@
+//! `src.openrouter` — OpenRouter API client with strict free-only enforcement, live model catalog, and fallback routing.
+module src.openrouter
+
+import std.core.env.{loadDotEnv, envString, envInt}
+import std.core.str.{strLen, strEq, strContainsCi}
+import std.fmt.text.{jsonGetStr, jsonGetI64}
+import std.net.http.{httpRequest, httpLastStatus}
+import src.lib.{FreePolicyVerdict, isStrictlyFreeModelId, appendJsonEscaped, buildOpenRouterPayload, filterOpenRouterModelsJson}
+import src.security_rt.{computeKeyFingerprint}
+
+/// Loads configuration from `.env` (highest file precedence) then `config/app.env` defaults.
+func loadProjectEnv() -> i64
+    memory: noHeap
+    allow: [fs, env]
+{
+    let n1 = loadDotEnv(".env")
+    let n2 = loadDotEnv("config/app.env")
+    if n1 > 0 {
+        return n1
+    }
+    return n2
+}
+
+/// Returns the configured OpenRouter API base URL.
+func getOpenRouterBaseUrl() -> str
+    memory: noHeap
+    allow: [env]
+{
+    return envString("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+}
+
+/// Returns the default OpenRouter model ID, strictly clamped to free-only (`"openrouter/free"` fallback).
+func getOpenRouterDefaultModel() -> TextBuf
+    memory: heap
+    allow: [env]
+{
+    let raw = envString("OPENROUTER_DEFAULT_MODEL", "openrouter/free")
+    var out = Text.new()
+    if isStrictlyFreeModelId(raw) {
+        let _1 = out.add(raw)
+    } else {
+        let _2 = out.add("openrouter/free")
+    }
+    return out
+}
+
+/// Returns the configured SQLite database path for agent state, memory, and KB persistence.
+func getAgentDbPath() -> str
+    memory: noHeap
+    allow: [env]
+{
+    return envString("SQLITE_PATH", "data/agent_state.db")
+}
+
+/// Returns the configured HTTP server port (`PORT`, default `8080`).
+func getHttpPort() -> i64
+    memory: noHeap
+    allow: [env]
+{
+    return envInt("PORT", 8080)
+}
+
+/// Returns `true` when `OPENROUTER_API_KEY` is present in environment configuration.
+func isOpenRouterKeyConfigured() -> bool
+    memory: noHeap
+    allow: [env]
+{
+    let key = envString("OPENROUTER_API_KEY", "")
+    return strLen(key) > 0
+}
+
+/// Returns a non-reversible HMAC-SHA256 fingerprint of `OPENROUTER_API_KEY` (`secret` tainted, `[E0510]` verified).
+func getOpenRouterKeyFingerprint() -> str
+    memory: noHeap
+    allow: [env]
+{
+    let hasKey = isOpenRouterKeyConfigured()
+    let secret apiKey = envString("OPENROUTER_API_KEY", "")
+    return computeKeyFingerprint(hasKey, apiKey, "mulk_agent_v1")
+}
+
+/// Fetches the raw `/models` JSON catalog from OpenRouter (`allow: [net, env]`).
+func fetchLiveModelsRaw() -> TextBuf
+    memory: heap
+    allow: [net, env]
+{
+    let base = getOpenRouterBaseUrl()
+    var url = Text.new()
+    always {
+        url.free()
+    }
+    let _1 = url.add(base)
+    let _2 = url.add("/models")
+    var hdrs = Text.new()
+    always {
+        hdrs.free()
+    }
+    let key = envString("OPENROUTER_API_KEY", "")
+    if strLen(key) > 0 {
+        let _h1 = hdrs.add("Authorization: Bearer ")
+        let _h2 = hdrs.add(key)
+        let _h3 = hdrs.add("\r\n")
+    }
+    let body = httpRequest("GET", url.asStr(), hdrs.asStr(), "")
+    let status = httpLastStatus()
+    var out = Text.new()
+    if status < 200 || status >= 300 || strLen(body) == 0 {
+        let _e1 = out.add("{\"error\":{\"message\":\"OpenRouter /models HTTP ")
+        let _e2 = out.addInt(status)
+        let _e3 = out.add("\"}}")
+        return out
+    }
+    let _ok = out.add(body)
+    return out
+}
+
+/// Fetches and filters ONLY strictly free (`$0` / `:free`) live OpenRouter models matching `query` and `minCtx`.
+func fetchLiveFreeModels(query: str, minCtx: i64, limit: i64) -> TextBuf
+    memory: heap
+    allow: [net, env]
+{
+    var raw = fetchLiveModelsRaw()
+    always {
+        raw.free()
+    }
+    return filterOpenRouterModelsJson(raw.asStr(), query, minCtx, limit)
+}
+
+/// Verifies against static rules and live OpenRouter catalog that `modelId` is strictly free (`$0`).
+func verifyModelLiveFree(modelId: str) -> FreePolicyVerdict
+    memory: heap
+    allow: [net, env]
+{
+    if !isStrictlyFreeModelId(modelId) {
+        return FreePolicyVerdict { allowed: false, reason: "blocked: only 'openrouter/free' or ':free' models are permitted" }
+    }
+    if strEq(modelId, "openrouter/free") {
+        return FreePolicyVerdict { allowed: true, reason: "verified openrouter/free router" }
+    }
+    var catalog = fetchLiveFreeModels(modelId, 0, 20)
+    always {
+        catalog.free()
+    }
+    let cs = catalog.asStr()
+    let matched = jsonGetI64(cs, "matched", -1)
+    if matched < 0 {
+        return FreePolicyVerdict { allowed: true, reason: "verified :free suffix (live catalog unreachable)" }
+    }
+    var i: i64 = 0
+    while i < 20 {
+        var pathBuf = Text.new()
+        let _p1 = pathBuf.add("models[")
+        let _p2 = pathBuf.addInt(i)
+        let _p3 = pathBuf.add("].id")
+        let foundId = jsonGetStr(cs, pathBuf.asStr())
+        pathBuf.free()
+        if strLen(foundId) == 0 {
+            break
+        }
+        if strEq(foundId, modelId) {
+            return FreePolicyVerdict { allowed: true, reason: "verified live free ($0) OpenRouter model" }
+        }
+        i = i + 1
+    }
+    return FreePolicyVerdict { allowed: false, reason: "blocked: model not found among live free ($0) OpenRouter models" }
+}
+
+/// Selects a strictly free fallback OpenRouter model different from `failedModel`.
+func pickFallbackFreeModel(failedModel: str) -> TextBuf
+    memory: heap
+    allow: [net, env]
+{
+    var out = Text.new()
+    if !strEq(failedModel, "openrouter/free") {
+        let _r = out.add("openrouter/free")
+        return out
+    }
+    var catalog = fetchLiveFreeModels("", 0, 10)
+    always {
+        catalog.free()
+    }
+    let cs = catalog.asStr()
+    var i: i64 = 0
+    while i < 10 {
+        var pathBuf = Text.new()
+        let _p1 = pathBuf.add("models[")
+        let _p2 = pathBuf.addInt(i)
+        let _p3 = pathBuf.add("].id")
+        let cand = jsonGetStr(cs, pathBuf.asStr())
+        pathBuf.free()
+        if strLen(cand) == 0 {
+            break
+        }
+        if !strEq(cand, failedModel) && isStrictlyFreeModelId(cand) && !strContainsCi(cand, "toolcall") && !strContainsCi(cand, "embed") {
+            let _c = out.add(cand)
+            return out
+        }
+        i = i + 1
+    }
+    let _fb = out.add("openrouter/free")
+    return out
+}
+
+/// Sends a chat completion request to OpenRouter `/chat/completions`, enforcing strict free-only guard at the transport boundary.
+func callOpenRouterChat(modelId: str, messagesArrayJson: str, tempMilli: i64, maxTokens: i64) -> TextBuf
+    memory: heap
+    allow: [net, env]
+{
+    var out = Text.new()
+    if !isStrictlyFreeModelId(modelId) {
+        let _blk = out.add("{\"error\":{\"message\":\"BLOCKED BY STRICT FREE-ONLY POLICY: paid models are forbidden\"}}")
+        return out
+    }
+    let apiKey = envString("OPENROUTER_API_KEY", "")
+    if strLen(apiKey) == 0 {
+        let _e = out.add("{\"error\":{\"message\":\"OPENROUTER_API_KEY is not configured. Set it in .env or export OPENROUTER_API_KEY.\"}}")
+        return out
+    }
+    let base = getOpenRouterBaseUrl()
+    let appName = envString("OPENROUTER_APP_NAME", "mulk_agent")
+    let siteUrl = envString("OPENROUTER_SITE_URL", "http://127.0.0.1:8080")
+    var url = Text.new()
+    always {
+        url.free()
+    }
+    let _u1 = url.add(base)
+    let _u2 = url.add("/chat/completions")
+    var hdrs = Text.new()
+    always {
+        hdrs.free()
+    }
+    let _h1 = hdrs.add("Authorization: Bearer ")
+    let _h2 = hdrs.add(apiKey)
+    let _h3 = hdrs.add("\r\nContent-Type: application/json\r\nHTTP-Referer: ")
+    let _h4 = hdrs.add(siteUrl)
+    let _h5 = hdrs.add("\r\nX-Title: ")
+    let _h6 = hdrs.add(appName)
+    let _h7 = hdrs.add("\r\n")
+    var payload = buildOpenRouterPayload(modelId, messagesArrayJson, tempMilli, maxTokens)
+    always {
+        payload.free()
+    }
+    let resp = httpRequest("POST", url.asStr(), hdrs.asStr(), payload.asStr())
+    let status = httpLastStatus()
+    if strLen(resp) == 0 {
+        let _f1 = out.add("{\"error\":{\"message\":\"OpenRouter request failed with HTTP status ")
+        let _f2 = out.addInt(status)
+        let _f3 = out.add("\"}}")
+        return out
+    }
+    if !strEq(resp, "") {
+        let _ok = out.add(resp)
+    }
+    return out
+}

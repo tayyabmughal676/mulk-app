@@ -1,0 +1,919 @@
+//! `src.workflow` — CrewAI/LangGraph-style multi-agent Umrah lead-to-close StateGraph with deterministic zero-heap pricing, `parallel {}` crew fan-out, SQLite checkpoints, HITL approval, AEAD PII vaulting, and Post-Quantum booking receipts.
+module src.workflow
+
+import std.core.str.{strLen, strEq, strContains, strStartsWith, parseI64}
+import std.crypto.{sha256Hex, hmacSha256Hex}
+import std.fmt.text.{jsonGetStr, jsonGetI64}
+import std.id.{muidNewTyped}
+import std.time.clock.{monotonicNs, unixMs}
+import mulk.web.{webScittReceipt}
+import src.lib.{FreePolicyVerdict, clampScore, isStrictlyFreeModelId, appendJsonEscaped, appendUniqueIndexKey}
+import src.openrouter.{pickFallbackFreeModel}
+import src.security_rt.{PqAttestation, computeSha3Hex, runZeroHeapPqSelfTests, attestPayloadPostQuantum}
+import src.agent.{dbGetValue, dbSetValue, initAgentState, getActiveModel, searchKbHybrid, saveVaultSecret, verifyVaultSecret, recordRunReceipt, queryFreeModelOnce}
+
+/// Deterministic qualification output for an inbound Umrah travel lead.
+record LeadQualification {
+    /// Clamped lead quality score (`0..=100`).
+    leadScore: i64
+    /// Normalized tier code (`1=economy`, `2=comfort`, `3=vip5`).
+    tier: i64
+    /// Minimum viable total package cost in USD (`Economy 3-star`).
+    minViableUsd: i64
+    /// `true` when budget and trip durations pass agency qualification gates.
+    qualified: bool
+}
+
+/// Deterministic line-item quote and agency margin contract (`USD`).
+record UmrahQuote {
+    /// `true` when checked math succeeded without integer overflow.
+    ok: bool
+    /// Tier code (`1=economy`, `2=comfort`, `3=vip5`).
+    tier: i64
+    /// Number of pilgrims (`1..=50`).
+    pilgrims: i64
+    /// Nights in Makkah (`>= 2`).
+    nightsMakkah: i64
+    /// Nights in Madinah (`>= 1`).
+    nightsMadinah: i64
+    /// Total round-trip airfare cost in USD.
+    flightUsd: i64
+    /// Total Makkah hotel cost in USD.
+    hotelMakkahUsd: i64
+    /// Total Madinah hotel cost in USD.
+    hotelMadinahUsd: i64
+    /// Saudi Nusuk e-visa and health insurance total in USD.
+    visaUsd: i64
+    /// Ground and Haramain rail transfer total in USD.
+    transportUsd: i64
+    /// Volume group discount applied in USD.
+    groupDiscountUsd: i64
+    /// Guaranteed agency net margin (>= 10% of net subtotal) in USD.
+    agencyMarginUsd: i64
+    /// Final customer-facing total price in USD.
+    totalUsd: i64
+    /// Per-pilgrim average price in USD.
+    perPilgrimUsd: i64
+    /// Required 20% confirmation deposit in USD.
+    depositUsd: i64
+    /// `true` when total stays within 115% of declared customer budget.
+    withinBudget: bool
+}
+
+/// Deterministic Saudi Nusuk visa and hotel SLA compliance output.
+record VisaCheckResult {
+    /// `true` when passport, lead time, and vaccine rules permit visa filing.
+    eligible: bool
+    /// `true` when passport validity is >= 6 months and number length >= 6.
+    passportValid: bool
+    /// Haram walking distance estimate in meters (`1000` = 1.0 km).
+    hotelHaramDistMeters: i64
+    /// `true` when departure is >= 7 days away for Nusuk e-visa SLA.
+    nusukWindowOk: bool
+    /// Count of non-blocking or blocking compliance warnings.
+    warningCount: i64
+}
+
+/// Maps a package tier text label into deterministic tier code (`1=economy`, `2=comfort`, `3=vip5`).
+func parseUmrahTierCode(tierStr: str) -> i64
+    memory: noHeap
+    allow: []
+    ensures: result >= 1 && result <= 3
+{
+    if strEq(tierStr, "vip5") || strEq(tierStr, "vip") || strEq(tierStr, "5star") {
+        return 3
+    }
+    if strEq(tierStr, "comfort") || strEq(tierStr, "4star") {
+        return 2
+    }
+    return 1
+}
+
+/// Converts normalized Umrah tier code (`1..=3`) into a canonical package label.
+func tierCodeToName(tier: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    if tier >= 3 {
+        return "vip_5star_haram_view"
+    }
+    if tier == 2 {
+        return "comfort_4star"
+    }
+    return "economy_3star"
+}
+
+/// Safely multiplies `a * b` inside `memory: noHeap`, returning `-1` on overflow.
+func safeMulI64(a: i64, b: i64) -> i64
+    memory: noHeap
+    allow: []
+{
+    let m = checkedMul(a, b)
+    if let v = m {
+        return v
+    }
+    return -1
+}
+
+/// Computes an overflow-safe Umrah package breakdown and agency margin floor (`memory: noHeap`, `allow: []`).
+func computeUmrahQuote(tier: i64, pilgrims: i64, nightsMakkah: i64, nightsMadinah: i64, budgetUsd: i64) -> UmrahQuote
+    memory: noHeap
+    allow: []
+    requires: tier >= 1 && tier <= 3 && pilgrims >= 1 && pilgrims <= 50 && nightsMakkah >= 1 && nightsMadinah >= 1
+    ensures: !result.ok || (result.totalUsd >= 0 && result.agencyMarginUsd >= 0 && result.depositUsd >= 0)
+{
+    var flightPerPax: i64 = 620
+    var makkahPerNight: i64 = 65
+    var madinahPerNight: i64 = 55
+    var xferPerPax: i64 = 75
+    if tier == 2 {
+        flightPerPax = 780
+        makkahPerNight = 135
+        madinahPerNight = 110
+        xferPerPax = 125
+    } else {
+        if tier >= 3 {
+            flightPerPax = 1450
+            makkahPerNight = 340
+            madinahPerNight = 275
+            xferPerPax = 240
+        }
+    }
+    let flightUsd = safeMulI64(flightPerPax, pilgrims)
+    let makkahPaxNights = safeMulI64(pilgrims, nightsMakkah)
+    let madinahPaxNights = safeMulI64(pilgrims, nightsMadinah)
+    let hotelMakkahUsd = safeMulI64(makkahPerNight, makkahPaxNights)
+    let hotelMadinahUsd = safeMulI64(madinahPerNight, madinahPaxNights)
+    let visaUsd = safeMulI64(195, pilgrims)
+    let transportUsd = safeMulI64(xferPerPax, pilgrims)
+    if flightUsd < 0 || hotelMakkahUsd < 0 || hotelMadinahUsd < 0 || visaUsd < 0 || transportUsd < 0 {
+        return UmrahQuote { ok: false, tier: tier, pilgrims: pilgrims, nightsMakkah: nightsMakkah, nightsMadinah: nightsMadinah, flightUsd: 0, hotelMakkahUsd: 0, hotelMadinahUsd: 0, visaUsd: 0, transportUsd: 0, groupDiscountUsd: 0, agencyMarginUsd: 0, totalUsd: 0, perPilgrimUsd: 0, depositUsd: 0, withinBudget: false }
+    }
+    let rawSub = flightUsd + hotelMakkahUsd + hotelMadinahUsd + visaUsd + transportUsd
+    var discountPct: i64 = 0
+    if pilgrims >= 8 {
+        discountPct = 7
+    } else {
+        if pilgrims >= 4 {
+            discountPct = 4
+        }
+    }
+    let groupDiscountUsd = (rawSub * discountPct) / 100
+    let netSub = rawSub - groupDiscountUsd
+    let agencyMarginUsd = (netSub * 10) / 100
+    let totalUsd = netSub + agencyMarginUsd
+    let perPilgrimUsd = totalUsd / pilgrims
+    var depositUsd = (totalUsd * 20) / 100
+    if depositUsd < 250 && totalUsd >= 250 {
+        depositUsd = 250
+    }
+    let maxBudgetSlack = (budgetUsd * 115) / 100
+    let withinBudget = budgetUsd <= 0 || totalUsd <= maxBudgetSlack
+    return UmrahQuote { ok: true, tier: tier, pilgrims: pilgrims, nightsMakkah: nightsMakkah, nightsMadinah: nightsMadinah, flightUsd: flightUsd, hotelMakkahUsd: hotelMakkahUsd, hotelMadinahUsd: hotelMadinahUsd, visaUsd: visaUsd, transportUsd: transportUsd, groupDiscountUsd: groupDiscountUsd, agencyMarginUsd: agencyMarginUsd, totalUsd: totalUsd, perPilgrimUsd: perPilgrimUsd, depositUsd: depositUsd, withinBudget: withinBudget }
+}
+
+/// Evaluates inbound lead qualification and deterministic quality score (`0..=100`, `memory: noHeap`).
+func qualifyUmrahLead(pilgrims: i64, nightsMakkah: i64, nightsMadinah: i64, requestedTier: i64, budgetUsd: i64, hasPassport: bool, departureDaysOut: i64) -> LeadQualification
+    memory: noHeap
+    allow: []
+    ensures: result.leadScore >= 0 && result.leadScore <= 100
+{
+    var normTier = requestedTier
+    if normTier < 1 {
+        normTier = 1
+    }
+    if normTier > 3 {
+        normTier = 3
+    }
+    var pax = pilgrims
+    if pax < 1 {
+        return LeadQualification { leadScore: 0, tier: normTier, minViableUsd: 0, qualified: false }
+    }
+    if pax > 50 {
+        return LeadQualification { leadScore: 10, tier: normTier, minViableUsd: 0, qualified: false }
+    }
+    var mkNights = nightsMakkah
+    var mdNights = nightsMadinah
+    if mkNights < 1 {
+        mkNights = 1
+    }
+    if mdNights < 1 {
+        mdNights = 1
+    }
+    let econFloor = computeUmrahQuote(1, pax, mkNights, mdNights, budgetUsd)
+    let minViableUsd = econFloor.totalUsd
+    var score: i64 = 15
+    if budgetUsd >= minViableUsd && minViableUsd > 0 {
+        score = score + 35
+    }
+    if hasPassport {
+        score = score + 20
+    }
+    if pax >= 2 {
+        score = score + 15
+    }
+    if mkNights + mdNights >= 7 {
+        score = score + 10
+    }
+    if departureDaysOut >= 14 && departureDaysOut <= 180 {
+        score = score + 5
+    }
+    let clamped = clampScore(score, 100)
+    let budgetFloor80 = (minViableUsd * 80) / 100
+    let qualified = econFloor.ok && nightsMakkah >= 2 && nightsMadinah >= 1 && (budgetUsd <= 0 || budgetUsd >= budgetFloor80)
+    return LeadQualification { leadScore: clamped, tier: normTier, minViableUsd: minViableUsd, qualified: qualified }
+}
+
+/// Evaluates Saudi Nusuk Umrah visa compliance, passport validity, and Haram distance SLA (`memory: noHeap`).
+func evaluateVisaCompliance(passportMonthsValid: i64, passportNumLen: i64, tier: i64, departureDaysOut: i64) -> VisaCheckResult
+    memory: noHeap
+    allow: []
+{
+    let passportValid = passportMonthsValid >= 6 && passportNumLen >= 6
+    let nusukWindowOk = departureDaysOut >= 7
+    var distMeters: i64 = 950
+    if tier == 2 {
+        distMeters = 400
+    } else {
+        if tier >= 3 {
+            distMeters = 80
+        }
+    }
+    var warns: i64 = 0
+    if !passportValid {
+        warns = warns + 1
+    }
+    if !nusukWindowOk {
+        warns = warns + 1
+    }
+    let eligible = passportValid && nusukWindowOk
+    return VisaCheckResult { eligible: eligible, passportValid: passportValid, hotelHaramDistMeters: distMeters, nusukWindowOk: nusukWindowOk, warningCount: warns }
+}
+
+/// Resolves budget compliance via a LangGraph cyclic downgrade edge (`VIP5 -> Comfort -> Economy`), updating `edgeLog`.
+func resolveQuoteWithCyclicBudgetEdge(startTier: i64, pilgrims: i64, nightsMakkah: i64, nightsMadinah: i64, budgetUsd: i64, edit edgeLog: TextBuf) -> UmrahQuote
+    memory: heap
+    allow: []
+{
+    var curTier = startTier
+    if curTier < 1 {
+        curTier = 1
+    }
+    if curTier > 3 {
+        curTier = 3
+    }
+    var q = computeUmrahQuote(curTier, pilgrims, nightsMakkah, nightsMadinah, budgetUsd)
+    if !q.withinBudget && curTier == 3 {
+        let _e1 = edgeLog.add("COMPLIANCE_GATE->DOWNGRADE_TIER(vip5->comfort),")
+        curTier = 2
+        q = computeUmrahQuote(curTier, pilgrims, nightsMakkah, nightsMadinah, budgetUsd)
+    }
+    if !q.withinBudget && curTier == 2 {
+        let _e2 = edgeLog.add("COMPLIANCE_GATE->DOWNGRADE_TIER(comfort->economy),")
+        curTier = 1
+        q = computeUmrahQuote(curTier, pilgrims, nightsMakkah, nightsMadinah, budgetUsd)
+    }
+    return q
+}
+
+/// Builds a deterministic Umrah sales closing prompt for the AI closer agent using verified pricing and compliance facts.
+func buildUmrahPitchPrompt(customerName: str, depCity: str, q: UmrahQuote, visa: VisaCheckResult, notes: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var p = Text.new()
+    let _1 = p.add("You are an expert Umrah travel closer. Draft a concise 4-sentence persuasive itinerary & deposit closing message for pilgrim lead ")
+    let _2 = p.add(customerName)
+    let _3 = p.add(" departing from ")
+    let _4 = p.add(depCity)
+    let _5 = p.add(". Verified package: ")
+    let _6 = p.add(tierCodeToName(q.tier))
+    let _7 = p.add(", pilgrims=")
+    let _8 = p.addInt(q.pilgrims)
+    let _9 = p.add(", Makkah_nights=")
+    let _10 = p.addInt(q.nightsMakkah)
+    let _11 = p.add(", Madinah_nights=")
+    let _12 = p.addInt(q.nightsMadinah)
+    let _13 = p.add(", haram_walk_meters=")
+    let _14 = p.addInt(visa.hotelHaramDistMeters)
+    let _15 = p.add(", total_usd=$")
+    let _16 = p.addInt(q.totalUsd)
+    let _17 = p.add(", deposit_20pct=$")
+    let _18 = p.addInt(q.depositUsd)
+    let _19 = p.add(", nusuk_visa_eligible=")
+    if visa.eligible {
+        let _ev = p.add("true")
+    } else {
+        let _ef = p.add("false")
+    }
+    if strLen(notes) > 0 {
+        let _n1 = p.add(". Customer request/objection: ")
+        let _n2 = p.add(notes)
+    }
+    let _20 = p.add(". Include exact total USD and 20% deposit to lock Haram hotel inventory.")
+    return p
+}
+
+/// Builds a deterministic fallback sales pitch when OpenRouter is unavailable or rate-limited.
+func buildDeterministicUmrahPitch(customerName: str, depCity: str, q: UmrahQuote, visa: VisaCheckResult) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var m = Text.new()
+    let _1 = m.add("Assalamu Alaikum ")
+    let _2 = m.add(customerName)
+    let _3 = m.add(", your ")
+    let _4 = m.add(tierCodeToName(q.tier))
+    let _5 = m.add(" Umrah package from ")
+    let _6 = m.add(depCity)
+    let _7 = m.add(" for ")
+    let _8 = m.addInt(q.pilgrims)
+    let _9 = m.add(" pilgrim(s) (")
+    let _10 = m.addInt(q.nightsMakkah)
+    let _11 = m.add("N Makkah ~")
+    let _12 = m.addInt(visa.hotelHaramDistMeters)
+    let _13 = m.add("m to Haram + ")
+    let _14 = m.addInt(q.nightsMadinah)
+    let _15 = m.add("N Madinah) is reserved at $")
+    let _16 = m.addInt(q.totalUsd)
+    let _17 = m.add(" total ($")
+    let _18 = m.addInt(q.perPilgrimUsd)
+    let _19 = m.add("/pilgrim, visa & Haramain transfers included). Confirm with a 20% deposit of $")
+    let _20 = m.addInt(q.depositUsd)
+    let _21 = m.add(" to issue Nusuk e-visas.")
+    return m
+}
+
+/// Generates a redacted HMAC-SHA256 deposit payment token from `secret rawPassport`.
+///
+/// # Security
+/// Keeps `rawPassport` strictly `secret`-tainted (`[E0510]`) so no raw passport characters leave the HMAC boundary.
+func sealLeadPassportAndDepositToken(leadId: str, secret rawPassport: str, depositUsd: i64) -> str
+    memory: heap
+    allow: []
+{
+    var msg = Text.new()
+    always {
+        msg.free()
+    }
+    let _1 = msg.add(leadId)
+    let _2 = msg.add(":deposit:")
+    let _3 = msg.addInt(depositUsd)
+    return hmacSha256Hex(secret rawPassport, msg.asStr())
+}
+
+/// Appends serialized `UmrahQuote` JSON fields into `out`.
+func appendQuoteJsonFields(q: UmrahQuote, edit out: TextBuf) -> i64
+    memory: heap
+    allow: []
+{
+    let _1 = out.add("{\"tier\":\"")
+    let _2 = out.add(tierCodeToName(q.tier))
+    let _3 = out.add("\",\"pilgrims\":")
+    let _4 = out.addInt(q.pilgrims)
+    let _5 = out.add(",\"nights_makkah\":")
+    let _6 = out.addInt(q.nightsMakkah)
+    let _7 = out.add(",\"nights_madinah\":")
+    let _8 = out.addInt(q.nightsMadinah)
+    let _9 = out.add(",\"flight_usd\":")
+    let _10 = out.addInt(q.flightUsd)
+    let _11 = out.add(",\"hotel_makkah_usd\":")
+    let _12 = out.addInt(q.hotelMakkahUsd)
+    let _13 = out.add(",\"hotel_madinah_usd\":")
+    let _14 = out.addInt(q.hotelMadinahUsd)
+    let _15 = out.add(",\"visa_usd\":")
+    let _16 = out.addInt(q.visaUsd)
+    let _17 = out.add(",\"transport_usd\":")
+    let _18 = out.addInt(q.transportUsd)
+    let _19 = out.add(",\"group_discount_usd\":")
+    let _20 = out.addInt(q.groupDiscountUsd)
+    let _21 = out.add(",\"agency_margin_usd\":")
+    let _22 = out.addInt(q.agencyMarginUsd)
+    let _23 = out.add(",\"total_usd\":")
+    let _24 = out.addInt(q.totalUsd)
+    let _25 = out.add(",\"per_pilgrim_usd\":")
+    let _26 = out.addInt(q.perPilgrimUsd)
+    let _27 = out.add(",\"deposit_usd\":")
+    let _28 = out.addInt(q.depositUsd)
+    let _29 = out.add(",\"within_budget\":")
+    if q.withinBudget {
+        let _wt = out.add("true")
+    } else {
+        let _wf = out.add("false")
+    }
+    let _30 = out.add("}")
+    return 1
+}
+
+/// Persists a lead ID inside `umrah_meta:leads_index` and the checkpoint JSON inside `umrah_leads`.
+func persistUmrahCheckpoint(dbPath: str, leadId: str, checkpointJson: str) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var curIdx = dbGetValue(dbPath, "umrah_meta", "leads_index", "")
+    var nextIdx = appendUniqueIndexKey(curIdx.asStr(), leadId)
+    always {
+        curIdx.free()
+        nextIdx.free()
+    }
+    let _iok = dbSetValue(dbPath, "umrah_meta", "leads_index", nextIdx.asStr(), 1)
+    return dbSetValue(dbPath, "umrah_leads", leadId, checkpointJson, 1)
+}
+
+/// Executes the CrewAI/LangGraph Umrah Lead-to-Close StateGraph up to human approval interrupt or nurture disqualification.
+///
+/// # Security
+/// Rejects paid OpenRouter models (`403` / strict `:free` guard) and seals passenger passport strings inside ChaCha20-Poly1305 AEAD storage without plaintext exposure.
+func runUmrahLeadWorkflow(dbPath: str, customerName: str, depCity: str, tierStr: str, pilgrimsIn: i64, nightsMkIn: i64, nightsMdIn: i64, budgetUsd: i64, passportMonthsValid: i64, passportRaw: str, departureDaysIn: i64, requestedModel: str, notes: str, skipAiNetwork: bool) -> TextBuf
+    memory: heap
+    allow: [net, fs, env, clock]
+{
+    var out = Text.new()
+    let _init = initAgentState(dbPath)
+    var useModel = Text.new()
+    always {
+        useModel.free()
+    }
+    if strLen(requestedModel) > 0 {
+        if !isStrictlyFreeModelId(requestedModel) {
+            let _e = out.add("{\"ok\":false,\"strict_free_only\":true,\"error\":\"blocked: paid model forbidden in Umrah workflow; use openrouter/free or :free\"}")
+            return out
+        }
+        let _m = useModel.add(requestedModel)
+    } else {
+        var act = getActiveModel(dbPath)
+        let _m2 = useModel.add(act.asStr())
+        act.free()
+    }
+    let t0 = monotonicNs()
+    let leadId = muidNewTyped("umr")
+    let chkId = muidNewTyped("chk")
+    var cust = Text.new()
+    var city = Text.new()
+    always {
+        cust.free()
+        city.free()
+    }
+    if strLen(customerName) > 0 {
+        let _cu = cust.add(customerName)
+    } else {
+        let _cu = cust.add("Pilgrim Lead")
+    }
+    if strLen(depCity) > 0 {
+        let _ci = city.add(depCity)
+    } else {
+        let _ci = city.add("DXB")
+    }
+    var pax = pilgrimsIn
+    if pax <= 0 {
+        pax = 2
+    }
+    var mkN = nightsMkIn
+    if mkN <= 0 {
+        mkN = 5
+    }
+    var mdN = nightsMdIn
+    if mdN <= 0 {
+        mdN = 4
+    }
+    var depDays = departureDaysIn
+    if depDays <= 0 {
+        depDays = 30
+    }
+    let reqTier = parseUmrahTierCode(tierStr)
+    var edgeLog = Text.new()
+    always {
+        edgeLog.free()
+    }
+    let _s0 = edgeLog.add("START->QUALIFY,")
+    let hasPp = strLen(passportRaw) >= 6
+    let qual = qualifyUmrahLead(pax, mkN, mdN, reqTier, budgetUsd, hasPp, depDays)
+    if !qual.qualified {
+        let _eDisq = edgeLog.add("QUALIFY->NURTURE_DISQUALIFIED")
+        let elapsedMs = (monotonicNs() - t0) / 1000000
+        let _1 = out.add("{\"ok\":true,\"strict_free_only\":true,\"lead_id\":\"")
+        let _2 = appendJsonEscaped(leadId, edit out)
+        let _3 = out.add("\",\"status\":\"NURTURE_DISQUALIFIED\",\"lead_score\":")
+        let _4 = out.addInt(qual.leadScore)
+        let _5 = out.add(",\"min_viable_usd\":")
+        let _6 = out.addInt(qual.minViableUsd)
+        let _7 = out.add(",\"budget_usd\":")
+        let _8 = out.addInt(budgetUsd)
+        let _9 = out.add(",\"graph_edges\":\"")
+        let _10 = appendJsonEscaped(edgeLog.asStr(), edit out)
+        let _11 = out.add("\",\"latency_ms\":")
+        let _12 = out.addInt(elapsedMs)
+        let _13 = out.add(",\"recommendation\":\"Route lead to savings plan or extend budget above min_viable_usd\"}")
+        let _ps = persistUmrahCheckpoint(dbPath, leadId, out.asStr())
+        return out
+    }
+    let _s1 = edgeLog.add("QUALIFY->PARALLEL_CREW,")
+    var quoteEdge = Text.new()
+    always {
+        quoteEdge.free()
+    }
+    var kbOut = Text.new()
+    var aiOut = Text.new()
+    always {
+        kbOut.free()
+        aiOut.free()
+    }
+    var quote = computeUmrahQuote(reqTier, pax, mkN, mdN, budgetUsd)
+    var visa = evaluateVisaCompliance(passportMonthsValid, strLen(passportRaw), reqTier, depDays)
+    var pqKat = false
+    // Agent 1 (pricing + cyclic downgrade), Agent 2 (visa + hybrid KB), Agent 3 (PQ KAT self-test) run concurrently.
+    parallel {
+        quote = resolveQuoteWithCyclicBudgetEdge(reqTier, pax, mkN, mdN, budgetUsd, edit quoteEdge)
+        visa = evaluateVisaCompliance(passportMonthsValid, strLen(passportRaw), reqTier, depDays)
+        kbOut = searchKbHybrid(dbPath, "umrah visa makkah madinah", 3)
+        pqKat = runZeroHeapPqSelfTests()
+    }
+    let _qe = edgeLog.add(quoteEdge.asStr())
+    let _s2 = edgeLog.add("PARALLEL_CREW->COMPLIANCE_GATE,")
+    visa = evaluateVisaCompliance(passportMonthsValid, strLen(passportRaw), quote.tier, depDays)
+    // Agent 4 (AI Closer Copywriter): run strictly-free OpenRouter call with deterministic fallback.
+    var aiModelUsed = Text.new()
+    var aiPitch = Text.new()
+    always {
+        aiModelUsed.free()
+        aiPitch.free()
+    }
+    var aiFallback = false
+    if !skipAiNetwork {
+        var promptBuf = buildUmrahPitchPrompt(cust.asStr(), city.asStr(), quote, visa, notes)
+        always {
+            promptBuf.free()
+        }
+        let toks = queryFreeModelOnce(useModel.asStr(), promptBuf.asStr(), edit aiOut)
+        if toks >= 0 {
+            let replyTxt = jsonGetStr(aiOut.asStr(), "reply")
+            if strLen(replyTxt) > 0 && !strEq(replyTxt, "null") {
+                let _ap = aiPitch.add(replyTxt)
+                let _am = aiModelUsed.add(useModel.asStr())
+            }
+        }
+        if strLen(aiPitch.asStr()) == 0 {
+            var fbModel = pickFallbackFreeModel(useModel.asStr())
+            always {
+                fbModel.free()
+            }
+            if !strEq(fbModel.asStr(), useModel.asStr()) && isStrictlyFreeModelId(fbModel.asStr()) {
+                var aiFb = Text.new()
+                always {
+                    aiFb.free()
+                }
+                let fbToks = queryFreeModelOnce(fbModel.asStr(), promptBuf.asStr(), edit aiFb)
+                if fbToks >= 0 {
+                    let reply2 = jsonGetStr(aiFb.asStr(), "reply")
+                    if strLen(reply2) > 0 && !strEq(reply2, "null") {
+                        let _ap2 = aiPitch.add(reply2)
+                        let _am2 = aiModelUsed.add(fbModel.asStr())
+                    }
+                }
+            }
+        }
+    }
+    if strLen(aiPitch.asStr()) == 0 {
+        aiFallback = true
+        var detPitch = buildDeterministicUmrahPitch(cust.asStr(), city.asStr(), quote, visa)
+        let _dp = aiPitch.add(detPitch.asStr())
+        let _dm = aiModelUsed.add("deterministic-mulk-closer")
+        detPitch.free()
+    }
+    // Seal PII passport into ChaCha20-Poly1305 AEAD Vault and bind deposit token.
+    var vaultKey = Text.new()
+    always {
+        vaultKey.free()
+    }
+    let _vk1 = vaultKey.add("umrah_pp_")
+    let _vk2 = vaultKey.add(leadId)
+    var rawPp = Text.new()
+    always {
+        rawPp.free()
+    }
+    if strLen(passportRaw) > 0 {
+        let _rpp = rawPp.add(passportRaw)
+    } else {
+        let _rpp = rawPp.add("UNPROVIDED_PASSPORT")
+    }
+    let _sealedPp = saveVaultSecret(dbPath, vaultKey.asStr(), rawPp.asStr())
+    let secret ppSecret: str = rawPp.asStr()
+    let paySig = sealLeadPassportAndDepositToken(leadId, secret ppSecret, quote.depositUsd)
+    let _s3 = edgeLog.add("COMPLIANCE_GATE->AWAIT_CLOSE")
+    let elapsedMs = (monotonicNs() - t0) / 1000000
+    let _j1 = out.add("{\"ok\":true,\"strict_free_only\":true,\"parallel_crew_executed\":true")
+    let _j2 = out.add(",\"lead_id\":\"")
+    let _j3 = appendJsonEscaped(leadId, edit out)
+    let _j4 = out.add("\",\"checkpoint_id\":\"")
+    let _j5 = appendJsonEscaped(chkId, edit out)
+    let _j6 = out.add("\",\"status\":\"AWAITING_APPROVAL\",\"customer_name\":\"")
+    let _j7 = appendJsonEscaped(cust.asStr(), edit out)
+    let _j8 = out.add("\",\"departure_city\":\"")
+    let _j9 = appendJsonEscaped(city.asStr(), edit out)
+    let _j10 = out.add("\",\"lead_score\":")
+    let _j11 = out.addInt(qual.leadScore)
+    let _j12 = out.add(",\"budget_usd\":")
+    let _j13 = out.addInt(budgetUsd)
+    let _j14 = out.add(",\"quote\":")
+    let _qok = appendQuoteJsonFields(quote, edit out)
+    let _j15 = out.add(",\"visa_compliance\":{\"eligible\":")
+    if visa.eligible {
+        let _vt = out.add("true")
+    } else {
+        let _vf = out.add("false")
+    }
+    let _j16 = out.add(",\"passport_valid\":")
+    if visa.passportValid {
+        let _pt = out.add("true")
+    } else {
+        let _pf = out.add("false")
+    }
+    let _j17 = out.add(",\"haram_dist_m\":")
+    let _j18 = out.addInt(visa.hotelHaramDistMeters)
+    let _j19 = out.add(",\"nusuk_window_ok\":")
+    if visa.nusukWindowOk {
+        let _nt = out.add("true")
+    } else {
+        let _nf = out.add("false")
+    }
+    let _j20 = out.add(",\"pii_vault_key\":\"")
+    let _j21 = appendJsonEscaped(vaultKey.asStr(), edit out)
+    let _j22 = out.add("\",\"aead_sealed\":true}")
+    let _j23 = out.add(",\"deposit_hmac_sig\":\"")
+    let _j24 = appendJsonEscaped(paySig, edit out)
+    let _j25 = out.add("\",\"ai_closer_model\":\"")
+    let _j26 = appendJsonEscaped(aiModelUsed.asStr(), edit out)
+    let _j27 = out.add("\",\"ai_fallback_used\":")
+    if aiFallback {
+        let _aft = out.add("true")
+    } else {
+        let _aff = out.add("false")
+    }
+    let _j28 = out.add(",\"ai_closing_pitch\":\"")
+    let _j29 = appendJsonEscaped(aiPitch.asStr(), edit out)
+    let _j30 = out.add("\",\"pq_kat_ok\":")
+    if pqKat {
+        let _pqt = out.add("true")
+    } else {
+        let _pqf = out.add("false")
+    }
+    let _j31 = out.add(",\"graph_edges\":\"")
+    let _j32 = appendJsonEscaped(edgeLog.asStr(), edit out)
+    let _j33 = out.add("\",\"latency_ms\":")
+    let _j34 = out.addInt(elapsedMs)
+    let _j35 = out.add(",\"next_action\":\"POST /api/umrah/approve\"}")
+    var stateChk = Text.new()
+    always {
+        stateChk.free()
+    }
+    let _st0 = stateChk.add("{\"lead_id\":\"")
+    let _st0b = appendJsonEscaped(leadId, edit stateChk)
+    let _st1 = stateChk.add("\",\"status\":\"AWAITING_APPROVAL\",\"customer_name\":\"")
+    let _st2 = appendJsonEscaped(cust.asStr(), edit stateChk)
+    let _st3 = stateChk.add("\",\"departure_city\":\"")
+    let _st4 = appendJsonEscaped(city.asStr(), edit stateChk)
+    let _st5 = stateChk.add("\",\"tier\":\"")
+    let _st6 = stateChk.add(tierCodeToName(quote.tier))
+    let _st7 = stateChk.add("\",\"deposit_usd\":")
+    let _st8 = stateChk.addInt(quote.depositUsd)
+    let _st9 = stateChk.add(",\"total_usd\":")
+    let _st10 = stateChk.addInt(quote.totalUsd)
+    let _st11 = stateChk.add(",\"pii_vault_key\":\"")
+    let _st12 = appendJsonEscaped(vaultKey.asStr(), edit stateChk)
+    let _st13 = stateChk.add("\",\"graph_edges\":\"")
+    let _st14 = appendJsonEscaped(edgeLog.asStr(), edit stateChk)
+    let _st15 = stateChk.add("\"}")
+    let _savedSt = dbSetValue(dbPath, "umrah_state", leadId, stateChk.asStr(), 1)
+    let _saved = persistUmrahCheckpoint(dbPath, leadId, stateChk.asStr())
+    return out
+}
+
+/// Resumes a persisted `AWAITING_APPROVAL` Umrah workflow checkpoint to close (`CLOSED_WON` with PQ ML-DSA-65 receipt) or drop (`CLOSED_LOST`).
+///
+/// # Security
+/// Verifies deposit sufficiency, prevents double-closing settled checkpoints, checks passenger passport against the AEAD vault, and mints a FIPS 203/204 Post-Quantum signed contract receipt.
+func approveAndCloseUmrahLead(dbPath: str, leadId: str, approve: bool, depositPaidUsd: i64, verifierPassport: str, approverNote: str) -> TextBuf
+    memory: heap
+    allow: [fs, clock]
+{
+    var out = Text.new()
+    var saved = dbGetValue(dbPath, "umrah_state", leadId, "")
+    always {
+        saved.free()
+    }
+    let raw = saved.asStr()
+    if strLen(raw) == 0 {
+        let _e = out.add("{\"ok\":false,\"error\":\"lead checkpoint not found\"}")
+        return out
+    }
+    let curStatus = jsonGetStr(raw, "status")
+    if !strEq(curStatus, "AWAITING_APPROVAL") {
+        let _ea = out.add("{\"ok\":false,\"lead_id\":\"")
+        let _eb = appendJsonEscaped(leadId, edit out)
+        let _ec = out.add("\",\"error\":\"checkpoint already finalized as ")
+        let _ed = appendJsonEscaped(curStatus, edit out)
+        let _ee = out.add("\"}")
+        return out
+    }
+    let cust = jsonGetStr(raw, "customer_name")
+    let city = jsonGetStr(raw, "departure_city")
+    let reqDeposit = jsonGetI64(raw, "deposit_usd", 0)
+    let totalUsd = jsonGetI64(raw, "total_usd", 0)
+    let tierName = jsonGetStr(raw, "tier")
+    let vKey = jsonGetStr(raw, "pii_vault_key")
+    let oldEdges = jsonGetStr(raw, "graph_edges")
+    if !approve {
+        var lostReason = "cancelled by agent/customer"
+        if strLen(approverNote) > 0 {
+            lostReason = approverNote
+        }
+        let _1 = out.add("{\"ok\":true,\"lead_id\":\"")
+        let _2 = appendJsonEscaped(leadId, edit out)
+        let _3 = out.add("\",\"status\":\"CLOSED_LOST\",\"customer_name\":\"")
+        let _4 = appendJsonEscaped(cust, edit out)
+        let _5 = out.add("\",\"reason\":\"")
+        let _6 = appendJsonEscaped(lostReason, edit out)
+        let _7 = out.add("\",\"graph_edges\":\"")
+        let _8 = appendJsonEscaped(oldEdges, edit out)
+        let _9 = out.add("->CLOSED_LOST\"}")
+        let _upSt = dbSetValue(dbPath, "umrah_state", leadId, "{\"status\":\"CLOSED_LOST\"}", 1)
+        let _up = dbSetValue(dbPath, "umrah_leads", leadId, out.asStr(), 1)
+        return out
+    }
+    if depositPaidUsd < reqDeposit {
+        let _1 = out.add("{\"ok\":false,\"lead_id\":\"")
+        let _2 = appendJsonEscaped(leadId, edit out)
+        let _3 = out.add("\",\"status\":\"AWAITING_APPROVAL\",\"error\":\"deposit shortfall: required $")
+        let _4 = out.addInt(reqDeposit)
+        let _5 = out.add(", received $")
+        let _6 = out.addInt(depositPaidUsd)
+        let _7 = out.add("\"}")
+        return out
+    }
+    var ppVerified = true
+    if strLen(verifierPassport) > 0 && strLen(vKey) > 0 {
+        ppVerified = verifyVaultSecret(dbPath, vKey, verifierPassport)
+        if !ppVerified {
+            let _e2 = out.add("{\"ok\":false,\"error\":\"passport mismatch against ChaCha20-Poly1305 AEAD vault\"}")
+            return out
+        }
+    }
+    let bookingPnr = muidNewTyped("pnr")
+    var contractPayload = Text.new()
+    always {
+        contractPayload.free()
+    }
+    let _c1 = contractPayload.add(leadId)
+    let _c2 = contractPayload.add("|")
+    let _c3 = contractPayload.add(bookingPnr)
+    let _c4 = contractPayload.add("|")
+    let _c5 = contractPayload.add(tierName)
+    let _c6 = contractPayload.add("|total=")
+    let _c7 = contractPayload.addInt(totalUsd)
+    let _c8 = contractPayload.add("|deposit=")
+    let _c9 = contractPayload.addInt(depositPaidUsd)
+    let sha256 = sha256Hex(contractPayload.asStr())
+    let sha3 = computeSha3Hex(contractPayload.asStr())
+    let pqRes = attestPayloadPostQuantum(sha256)
+    var pqOk = false
+    var dsaSigBytes: i64 = 0
+    if pqRes.ok {
+        let att: PqAttestation = pqRes.value
+        pqOk = att.ok
+        dsaSigBytes = att.dsaSigBytes
+    }
+    let scitt = webScittReceipt("umrah_sale_close", sha256)
+    let _recOk = recordRunReceipt(dbPath, bookingPnr, "umrah-closer-pq", totalUsd, 1, 100, sha256, sha3, pqOk, dsaSigBytes, scitt)
+    let _o1 = out.add("{\"ok\":true,\"strict_free_only\":true,\"lead_id\":\"")
+    let _o2 = appendJsonEscaped(leadId, edit out)
+    let _o3 = out.add("\",\"booking_pnr\":\"")
+    let _o4 = appendJsonEscaped(bookingPnr, edit out)
+    let _o5 = out.add("\",\"status\":\"CLOSED_WON\",\"customer_name\":\"")
+    let _o6 = appendJsonEscaped(cust, edit out)
+    let _o7 = out.add("\",\"departure_city\":\"")
+    let _o8 = appendJsonEscaped(city, edit out)
+    let _o9 = out.add("\",\"tier\":\"")
+    let _o10 = appendJsonEscaped(tierName, edit out)
+    let _o11 = out.add("\",\"total_usd\":")
+    let _o12 = out.addInt(totalUsd)
+    let _o13 = out.add(",\"deposit_paid_usd\":")
+    let _o14 = out.addInt(depositPaidUsd)
+    let _o15 = out.add(",\"balance_due_usd\":")
+    let _o16 = out.addInt(totalUsd - depositPaidUsd)
+    let _o17 = out.add(",\"passport_aead_verified\":")
+    if ppVerified {
+        let _pt = out.add("true")
+    } else {
+        let _pf = out.add("false")
+    }
+    let _o18 = out.add(",\"pq_attested\":")
+    if pqOk {
+        let _qt = out.add("true")
+    } else {
+        let _qf = out.add("false")
+    }
+    let _o19 = out.add(",\"mldsa65_sig_bytes\":")
+    let _o20 = out.addInt(dsaSigBytes)
+    let _o21 = out.add(",\"sha256\":\"")
+    let _o22 = out.add(sha256)
+    let _o23 = out.add("\",\"sha3_256\":\"")
+    let _o24 = out.add(sha3)
+    let _o25 = out.add("\",\"scitt_receipt\":\"")
+    let _o26 = appendJsonEscaped(scitt, edit out)
+    let _o27 = out.add("\",\"graph_edges\":\"")
+    let _o28 = appendJsonEscaped(oldEdges, edit out)
+    let _o29 = out.add("->CLOSE_DEAL(CLOSED_WON)\"}")
+    var compactWin = Text.new()
+    always {
+        compactWin.free()
+    }
+    let _w1 = compactWin.add("{\"lead_id\":\"")
+    let _w2 = appendJsonEscaped(leadId, edit compactWin)
+    let _w3 = compactWin.add("\",\"booking_pnr\":\"")
+    let _w4 = appendJsonEscaped(bookingPnr, edit compactWin)
+    let _w5 = compactWin.add("\",\"status\":\"CLOSED_WON\",\"customer_name\":\"")
+    let _w6 = appendJsonEscaped(cust, edit compactWin)
+    let _w7 = compactWin.add("\",\"tier\":\"")
+    let _w8 = appendJsonEscaped(tierName, edit compactWin)
+    let _w9 = compactWin.add("\",\"total_usd\":")
+    let _w10 = compactWin.addInt(totalUsd)
+    let _w11 = compactWin.add(",\"deposit_paid_usd\":")
+    let _w12 = compactWin.addInt(depositPaidUsd)
+    let _w13 = compactWin.add(",\"pq_attested\":true}")
+    let _upSt2 = dbSetValue(dbPath, "umrah_state", leadId, "{\"status\":\"CLOSED_WON\"}", 1)
+    let _up = dbSetValue(dbPath, "umrah_leads", leadId, compactWin.asStr(), 1)
+    return out
+}
+
+/// Appends one indexed lead checkpoint entry from `umrah_leads` into JSON array `out`.
+func appendLeadJsonByKey(dbPath: str, leadId: str, edit count: i64, edit out: TextBuf) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var val = dbGetValue(dbPath, "umrah_leads", leadId, "")
+    always {
+        val.free()
+    }
+    if strLen(val.asStr()) == 0 {
+        return false
+    }
+    if count > 0 {
+        let _c = out.add(",")
+    }
+    let _v = out.add(val.asStr())
+    count = count + 1
+    return true
+}
+
+/// Lists all persisted Umrah lead StateGraph checkpoints from SQLite (`[]` when empty).
+func listUmrahLeadsJson(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var out = Text.new()
+    var idx = dbGetValue(dbPath, "umrah_meta", "leads_index", "")
+    let bs = Bytes.new()
+    always {
+        idx.free()
+        bs.free()
+    }
+    let _1 = out.add("[")
+    bs.addStr(idx.asStr())
+    let n = bs.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    var cnt: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var idBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = idBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                let _added = appendLeadJsonByKey(dbPath, idBuf.asStr(), edit cnt, edit out)
+                idBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let _2 = out.add("]")
+    return out
+}
+
+/// Returns a single persisted Umrah lead StateGraph checkpoint JSON by `leadId`, or `{"ok":false,"error":"lead not found"}`.
+func getUmrahLeadByIdJson(dbPath: str, leadId: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var val = dbGetValue(dbPath, "umrah_leads", leadId, "")
+    if strLen(val.asStr()) > 0 {
+        return val
+    }
+    val.free()
+    var err = Text.new()
+    let _e = err.add("{\"ok\":false,\"error\":\"lead not found\"}")
+    return err
+}

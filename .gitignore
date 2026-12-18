@@ -1,0 +1,44 @@
+# Mulk compiler, build, and IR/accelerator caches
+.mulk-cache/
+target/
+build/
+dist/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.out
+*.elf
+*.mlir
+*.ptx
+*.spvasm
+*.wasm
+*.provenance.json
+*.cdx.json
+*.audit.json
+*.multi-bom.json
+
+# Runtime state, SQLite databases, VectorDB snapshots, and auto-generated DB migration metadata
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.mvec1
+migrations/.mulk_schema_snapshot.json
+migrations/.mulk_db_applied.txt
+migrations/
+
+# Secrets and local environment overrides
+.env
+.env.*
+!.env.example
+
+# OS, logs, and scratch files
+.DS_Store
+*.log
+*.tmp
+tmp/
+.tmp/

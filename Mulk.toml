@@ -1,0 +1,16 @@
+[package]
+name = "mulk_app"
+version = "0.1.0"
+edition = "2027"
+entry = "src/main.mlk"
+
+[security]
+allowBuildScripts = false
+requireSignedPackages = true
+emitSbom = "cyclonedx"
+
+[realtime]
+strictWcet = true
+forbidHeapAlloc = false
+
+[dependencies]

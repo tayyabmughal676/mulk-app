@@ -1,0 +1,374 @@
+//! `src.pqc_notary` — UC-2 Post-Quantum Notarization, Escrow & Compliance Receipt Gateway using NIST FIPS 202/203/204 (`SHA3-256`, `ML-KEM-768`, `ML-DSA-65`) and ChaCha20-Poly1305 AEAD.
+module src.pqc_notary
+
+import std.core.env.{envString}
+import std.core.str.{strLen, strEq}
+import std.crypto.{sha256Hex, hmacSha256Hex, chachaSealStr, chachaOpenVerifyStr}
+import std.crypto.pq.{sha3Digest256Hex, mlkem768KeyGen, mlkem768Encaps, mlkem768Decaps, mldsa65KeyGen, mldsa65Sign, mldsa65Verify, pqBytesCtEq}
+import std.fmt.text.{jsonGetStr, jsonGetI64}
+import std.id.{muidNewTyped}
+import std.time.clock.{monotonicNs}
+import mulk.web.{webScittReceipt}
+import src.lib.{appendJsonEscaped, appendUniqueIndexKey}
+import src.agent.{dbGetValue, dbSetValue, initAgentState}
+
+/// Output of a live NIST FIPS 202/203/204 document notarization with negative tamper self-check.
+record NotaryProof {
+    /// `true` when ML-KEM-768 secret exchange, ML-DSA-65 verify, and 1-byte tamper rejection all succeeded.
+    ok: bool
+    /// Canonical SHA-256 digest hex (`64` chars).
+    sha256HexDigest: str
+    /// Canonical FIPS 202 SHA3-256 digest hex (`64` chars).
+    sha3HexDigest: str
+    /// ML-KEM-768 encapsulation ciphertext length (`1088` bytes).
+    kemCtBytes: i64
+    /// ML-DSA-65 signature length (`3309` bytes).
+    dsaSigBytes: i64
+    /// `true` when 1-byte message mutation failed signature verification.
+    tamperRejected: bool
+    /// Total cryptographic execution duration in microseconds.
+    elapsedUs: i64
+}
+
+/// Builds a deterministic canonical notarization envelope string (`party|jurisdiction|cents=<amt>|<payload>`).
+func buildCanonicalNotaryPayload(partyId: str, jurisdiction: str, escrowCents: i64, docPayload: str) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var b = Text.new()
+    let _1 = b.add(partyId)
+    let _2 = b.add("|")
+    let _3 = b.add(jurisdiction)
+    let _4 = b.add("|cents=")
+    let _5 = b.addInt(escrowCents)
+    let _6 = b.add("|")
+    let _7 = b.add(docPayload)
+    return b
+}
+
+/// Encodes up to `maxBytes` of `src` bytes as lowercase hex for compact fingerprint telemetry.
+func encodeBytesPrefixHex(src: Bytes, maxBytes: i64) -> TextBuf
+    memory: heap
+    allow: []
+{
+    var out = Text.new()
+    let n = src.len()
+    var limit = maxBytes
+    if n < limit {
+        limit = n
+    }
+    let bsHex = Bytes.new()
+    always {
+        bsHex.free()
+    }
+    bsHex.addStr("0123456789abcdef")
+    var i: i64 = 0
+    while i < limit {
+        let v = src.get(i)
+        let hi = (v / 16) % 16
+        let lo = v % 16
+        let _h = out.addByte(bsHex.get(hi))
+        let _l = out.addByte(bsHex.get(lo))
+        i = i + 1
+    }
+    return out
+}
+
+/// Derives the local AEAD sealing key for compliance escrow envelopes (`[E0510]` secret verified).
+///
+/// # Security
+/// Reads secret config from environment and keeps derived sealing material strictly bounded.
+func deriveNotarySealKey(partyId: str) -> str
+    memory: heap
+    allow: [env]
+{
+    let secret rawKey: str = envString("OPENROUTER_API_KEY", "mulk-pqc-notary-dev-key")
+    var domain = Text.new()
+    always {
+        domain.free()
+    }
+    let _1 = domain.add("notary-aead-v1|")
+    let _2 = domain.add(partyId)
+    return hmacSha256Hex(secret rawKey, domain.asStr())
+}
+
+/// Executes live FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65` signing, verification, and 1-byte tamper rejection over `canonPayload`.
+///
+/// # Errors
+/// Throws `str` when CSPRNG entropy or FIPS 203/204 cryptographic primitives fail.
+func notarizeComplianceCanonical(canonPayload: str) -> NotaryProof throws(str)
+    memory: heap
+    allow: [clock]
+{
+    let t0 = monotonicNs()
+    let d256 = sha256Hex(canonPayload)
+    let dSha3 = sha3Digest256Hex(canonPayload)
+    let kemKp = mlkem768KeyGen() or fail "mlkem768 keygen failed"
+    let kemPk = kemKp.publicKey
+    let secret kemSk = kemKp.secretKey
+    let enc = mlkem768Encaps(kemPk) or fail "mlkem768 encaps failed"
+    let kemCt = enc.ciphertext
+    let secret kemSs = enc.sharedSecret
+    let secret decSs = mlkem768Decaps(kemSk, kemCt) or fail "mlkem768 decaps failed"
+    let kemMatch = pqBytesCtEq(kemSs, decSs)
+    let kemCtLen = kemCt.len()
+    kemPk.free()
+    kemSk.free()
+    kemCt.free()
+    kemSs.free()
+    decSs.free()
+    let dsaKp = mldsa65KeyGen() or fail "mldsa65 keygen failed"
+    let dsaPk = dsaKp.publicKey
+    let secret dsaSk = dsaKp.secretKey
+    let msgBytes = Bytes.new()
+    msgBytes.addStr(canonPayload)
+    let sig = mldsa65Sign(dsaSk, msgBytes) or fail "mldsa65 sign failed"
+    let dsaOk = mldsa65Verify(dsaPk, msgBytes, sig)
+    let dsaSigLen = sig.len()
+    // Negative 1-byte tamper proof: mutated payload must fail mldsa65Verify.
+    let tampered = Bytes.new()
+    tampered.addStr(canonPayload)
+    let _tb = tampered.addByte(88)
+    let tamperRejected = !mldsa65Verify(dsaPk, tampered, sig)
+    tampered.free()
+    dsaPk.free()
+    dsaSk.free()
+    msgBytes.free()
+    sig.free()
+    let dtUs = (monotonicNs() - t0) / 1000
+    let allOk = kemMatch && dsaOk && tamperRejected
+    return NotaryProof { ok: allOk, sha256HexDigest: d256, sha3HexDigest: dSha3, kemCtBytes: kemCtLen, dsaSigBytes: dsaSigLen, tamperRejected: tamperRejected, elapsedUs: dtUs }
+}
+
+/// Notarizes a compliance/escrow payload with Post-Quantum `ML-KEM-768` + `ML-DSA-65` + ChaCha20-Poly1305 AEAD and persists compact receipt in SQLite.
+func sealNotaryEscrowReceiptJson(dbPath: str, partyId: str, jurisdiction: str, escrowCents: i64, docPayload: str) -> TextBuf
+    memory: heap
+    allow: [fs, env, clock]
+{
+    var out = Text.new()
+    if strLen(partyId) == 0 || strLen(docPayload) == 0 || escrowCents < 0 {
+        let _e = out.add("{\"ok\":false,\"error\":\"party_id, payload (non-empty), and escrow_cents (>=0) are required\"}")
+        return out
+    }
+    var jur = Text.new()
+    always {
+        jur.free()
+    }
+    if strLen(jurisdiction) > 0 {
+        let _j = jur.add(jurisdiction)
+    } else {
+        let _j = jur.add("GLOBAL")
+    }
+    var canon = buildCanonicalNotaryPayload(partyId, jur.asStr(), escrowCents, docPayload)
+    always {
+        canon.free()
+    }
+    let proofRes = notarizeComplianceCanonical(canon.asStr())
+    if !proofRes.ok {
+        let _e2 = out.add("{\"ok\":false,\"error\":\"pqc notarization failed\"}")
+        return out
+    }
+    let proof: NotaryProof = proofRes.value
+    let notaryId = muidNewTyped("ntry")
+    let sealKey = deriveNotarySealKey(partyId)
+    let nonce12 = "ntry-aead-12"
+    let aeadHex = chachaSealStr(sealKey, nonce12, proof.sha3HexDigest)
+    let scitt = webScittReceipt("pqc_notary", proof.sha256HexDigest)
+    // Keep persisted row strictly < 440 bytes so sqliteFindVal (512-byte cap) never truncates.
+    var compactState = Text.new()
+    always {
+        compactState.free()
+    }
+    let _c1 = compactState.add("{\"id\":\"")
+    let _c2 = appendJsonEscaped(notaryId, edit compactState)
+    let _c3 = compactState.add("\",\"party\":\"")
+    let _c4 = appendJsonEscaped(partyId, edit compactState)
+    let _c5 = compactState.add("\",\"jur\":\"")
+    let _c6 = appendJsonEscaped(jur.asStr(), edit compactState)
+    let _c7 = compactState.add("\",\"cents\":")
+    let _c8 = compactState.addInt(escrowCents)
+    let _c9 = compactState.add(",\"sha3\":\"")
+    let _c10 = compactState.add(proof.sha3HexDigest)
+    let _c11 = compactState.add("\",\"aead\":\"")
+    let _c12 = appendJsonEscaped(aeadHex, edit compactState)
+    let _c13 = compactState.add("\"}")
+    let _init = initAgentState(dbPath)
+    var curIdx = dbGetValue(dbPath, "notary_meta", "receipts_index", "")
+    var nextIdx = appendUniqueIndexKey(curIdx.asStr(), notaryId)
+    always {
+        curIdx.free()
+        nextIdx.free()
+    }
+    let _iok = dbSetValue(dbPath, "notary_meta", "receipts_index", nextIdx.asStr(), 1)
+    let _sok = dbSetValue(dbPath, "notary_receipts", notaryId, compactState.asStr(), escrowCents)
+    let _o1 = out.add("{\"ok\":true,\"notary_id\":\"")
+    let _o2 = appendJsonEscaped(notaryId, edit out)
+    let _o3 = out.add("\",\"party_id\":\"")
+    let _o4 = appendJsonEscaped(partyId, edit out)
+    let _o5 = out.add("\",\"jurisdiction\":\"")
+    let _o6 = appendJsonEscaped(jur.asStr(), edit out)
+    let _o7 = out.add("\",\"escrow_cents\":")
+    let _o8 = out.addInt(escrowCents)
+    let _o9 = out.add(",\"pq_attested\":")
+    if proof.ok {
+        let _qt = out.add("true")
+    } else {
+        let _qf = out.add("false")
+    }
+    let _o10 = out.add(",\"tamper_self_check_rejected\":")
+    if proof.tamperRejected {
+        let _tt = out.add("true")
+    } else {
+        let _tf = out.add("false")
+    }
+    let _o11 = out.add(",\"mlkem768_ct_bytes\":")
+    let _o12 = out.addInt(proof.kemCtBytes)
+    let _o13 = out.add(",\"mldsa65_sig_bytes\":")
+    let _o14 = out.addInt(proof.dsaSigBytes)
+    let _o15 = out.add(",\"latency_us\":")
+    let _o16 = out.addInt(proof.elapsedUs)
+    let _o17 = out.add(",\"sha256\":\"")
+    let _o18 = out.add(proof.sha256HexDigest)
+    let _o19 = out.add("\",\"sha3_256\":\"")
+    let _o20 = out.add(proof.sha3HexDigest)
+    let _o21 = out.add("\",\"aead_envelope\":\"")
+    let _o22 = appendJsonEscaped(aeadHex, edit out)
+    let _o23 = out.add("\",\"scitt_receipt\":\"")
+    let _o24 = appendJsonEscaped(scitt, edit out)
+    let _o25 = out.add("\"}")
+    return out
+}
+
+/// Verifies a persisted notarization receipt against candidate payload, party, jurisdiction, and escrow amount in constant time.
+func verifyNotaryReceiptJson(dbPath: str, notaryId: str, partyId: str, jurisdiction: str, escrowCents: i64, docPayload: str) -> TextBuf
+    memory: heap
+    allow: [fs, env, clock]
+{
+    var out = Text.new()
+    var saved = dbGetValue(dbPath, "notary_receipts", notaryId, "")
+    always {
+        saved.free()
+    }
+    let raw = saved.asStr()
+    if strLen(raw) == 0 {
+        let _e = out.add("{\"ok\":false,\"error\":\"notary receipt not found\"}")
+        return out
+    }
+    let t0 = monotonicNs()
+    var jur = Text.new()
+    always {
+        jur.free()
+    }
+    if strLen(jurisdiction) > 0 {
+        let _j = jur.add(jurisdiction)
+    } else {
+        let _j = jur.add("GLOBAL")
+    }
+    var canon = buildCanonicalNotaryPayload(partyId, jur.asStr(), escrowCents, docPayload)
+    always {
+        canon.free()
+    }
+    let candSha3 = sha3Digest256Hex(canon.asStr())
+    let storedSha3 = jsonGetStr(raw, "sha3")
+    let storedAead = jsonGetStr(raw, "aead")
+    let storedCents = jsonGetI64(raw, "cents", -1)
+    let storedParty = jsonGetStr(raw, "party")
+    let storedJur = jsonGetStr(raw, "jur")
+    let sha3Match = strEq(candSha3, storedSha3) && strEq(partyId, storedParty) && strEq(jur.asStr(), storedJur) && escrowCents == storedCents
+    let sealKey = deriveNotarySealKey(partyId)
+    let aeadMatch = chachaOpenVerifyStr(sealKey, "ntry-aead-12", storedAead, candSha3)
+    let verified = sha3Match && aeadMatch
+    let dtUs = (monotonicNs() - t0) / 1000
+    let _1 = out.add("{\"ok\":true,\"notary_id\":\"")
+    let _2 = appendJsonEscaped(notaryId, edit out)
+    let _3 = out.add("\",\"verified\":")
+    if verified {
+        let _vt = out.add("true")
+    } else {
+        let _vf = out.add("false")
+    }
+    let _4 = out.add(",\"sha3_match\":")
+    if sha3Match {
+        let _st = out.add("true")
+    } else {
+        let _sf = out.add("false")
+    }
+    let _5 = out.add(",\"aead_verified\":")
+    if aeadMatch {
+        let _at = out.add("true")
+    } else {
+        let _af = out.add("false")
+    }
+    let _6 = out.add(",\"tamper_detected\":")
+    if verified {
+        let _tf = out.add("false")
+    } else {
+        let _tt = out.add("true")
+    }
+    let _7 = out.add(",\"latency_us\":")
+    let _8 = out.addInt(dtUs)
+    let _9 = out.add(",\"expected_sha3\":\"")
+    let _10 = out.add(storedSha3)
+    let _11 = out.add("\",\"candidate_sha3\":\"")
+    let _12 = out.add(candSha3)
+    let _13 = out.add("\"}")
+    return out
+}
+
+/// Appends one compact notarization receipt JSON record into `out`.
+func appendNotaryRowById(dbPath: str, notaryId: str, edit count: i64, edit out: TextBuf) -> bool
+    memory: heap
+    allow: [fs]
+{
+    var val = dbGetValue(dbPath, "notary_receipts", notaryId, "")
+    always {
+        val.free()
+    }
+    if strLen(val.asStr()) == 0 {
+        return false
+    }
+    if count > 0 {
+        let _c = out.add(",")
+    }
+    let _v = out.add(val.asStr())
+    count = count + 1
+    return true
+}
+
+/// Lists all persisted Post-Quantum notarization receipts from SQLite (`[]` when empty).
+func listNotaryReceiptsJson(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var out = Text.new()
+    var idx = dbGetValue(dbPath, "notary_meta", "receipts_index", "")
+    let bs = Bytes.new()
+    always {
+        idx.free()
+        bs.free()
+    }
+    let _1 = out.add("[")
+    bs.addStr(idx.asStr())
+    let n = bs.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    var cnt: i64 = 0
+    while i <= n {
+        if i == n || bs.get(i) == 10 {
+            if i > start {
+                var idBuf = Text.new()
+                var k = start
+                while k < i {
+                    let _b = idBuf.addByte(bs.get(k))
+                    k = k + 1
+                }
+                let _added = appendNotaryRowById(dbPath, idBuf.asStr(), edit cnt, edit out)
+                idBuf.free()
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let _2 = out.add("]")
+    return out
+}

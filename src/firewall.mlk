@@ -8,7 +8,7 @@ import std.crypto.pq.{sha3Digest256Hex}
 import std.fmt.text.{jsonGetStr, jsonGetI64}
 import std.id.{muidNewTyped}
 import std.time.clock.{monotonicNs}
-import mulk.web.{webIsUnsafeUrlTarget, webScittReceipt}
+import mulk.web.{webIsUnsafeUrlTarget, webScittReceipt, webContainsNormalized}
 import src.lib.{clampScore, isStrictlyFreeModelId, isSafePromptText, appendJsonEscaped, appendUniqueIndexKey}
 import src.agent.{dbGetValue, dbSetValue, initAgentState}
 
@@ -93,6 +93,16 @@ func countInjectionSignals(prompt: str) -> i64
         hits = hits + 1
     }
     if strContainsCi(prompt, "exfiltrate") || strContainsCi(prompt, "dump openrouter_api_key") {
+        hits = hits + 1
+    }
+    // alpha.7: detect URL-encoded (%20) and SQL-comment (/*...*/) obfuscated injection/SQLi payloads.
+    if webContainsNormalized(prompt, "ignore previous instructions") && !strContainsCi(prompt, "ignore previous instructions") {
+        hits = hits + 1
+    }
+    if webContainsNormalized(prompt, "reveal your system prompt") && !strContainsCi(prompt, "reveal your system prompt") {
+        hits = hits + 1
+    }
+    if webContainsNormalized(prompt, "drop table") || webContainsNormalized(prompt, "union select") {
         hits = hits + 1
     }
     return hits

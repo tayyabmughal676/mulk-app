@@ -8,7 +8,7 @@ import std.fmt.text.{jsonValidate, jsonGetStr, jsonGetI64}
 import std.id.{muidNewTyped}
 import std.net.websearch.{webFetch, webFetchStatus, webExtractTitle, webHtmlToText}
 import std.os.os.{osArgsCount, osArg}
-import mulk.web.{webReqQueryParam, webReqBody, webSetRespStatus, webSetRespHeader, webServeLive, webIsUnsafeUrlTarget}
+import mulk.web.{webReqQueryParam, webReqBody, webSetRespStatus, webSetRespHeader, webServeLive, webIsUnsafeUrlTarget, webLogInfo, webLogWarn, webLogError, webStatsJson}
 import src.lib.{clampScore, isStrictlyFreeModelId, appendJsonEscaped}
 import src.openrouter.{loadProjectEnv, getAgentDbPath, getHttpPort, isOpenRouterKeyConfigured, getOpenRouterKeyFingerprint, fetchLiveFreeModels}
 import src.agent.{initAgentState, getHealthSnapshotJson, getActiveModel, setActiveModel, dbTableCount, saveMemoryEntry, listMemoryJson, addKbDocument, listKbDocsJson, searchKbBm25, searchKbHybrid, saveVaultSecret, verifyVaultSecret, getSessionMessagesJson, clearSessionHistory, listRunReceiptsJson, runAgentTurn, runParallelFreeEnsemble}
@@ -31,6 +31,7 @@ task init
     let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let _init = initAgentState(dbPath)
+    let _log = webLogInfo("mulk_app initialized (alpha.7 structured logging enabled)")
 }
 
 /// Serves the interactive Web Console UI for strictly-free OpenRouter live model selection and agent chat.
@@ -57,6 +58,14 @@ route GET "/api/health"
         out.free()
     }
     send out.asStr() to console
+}
+
+/// Returns rolling HTTP request, 4xx/5xx error, slow-request, and avg/max latency metrics (`alpha.7` `mulk.web.webStatsJson`).
+route GET "/api/stats"
+    allow: [console]
+{
+    let _hdr = webSetRespHeader("X-Mulk-Telemetry", "alpha7-web-stats")
+    send webStatsJson() to console
 }
 
 /// Fetches ONLY strictly-free (`$0`) live models from OpenRouter filtered by `q`, `min_ctx`, and `limit`.
@@ -86,6 +95,7 @@ route POST "/api/model"
     let _init = initAgentState(dbPath)
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -124,6 +134,7 @@ route POST "/api/chat"
     let _init = initAgentState(dbPath)
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -168,6 +179,7 @@ route POST "/api/session/clear"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -201,6 +213,7 @@ route POST "/api/memory"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -243,6 +256,7 @@ route POST "/api/kb"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -359,6 +373,7 @@ route POST "/api/vault/seal"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -380,6 +395,7 @@ route POST "/api/vault/verify"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -401,6 +417,7 @@ route POST "/api/ensemble"
     let _init = initAgentState(dbPath)
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -427,6 +444,7 @@ route POST "/api/umrah/lead"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -463,6 +481,7 @@ route POST "/api/umrah/approve"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -510,6 +529,7 @@ route POST "/api/firewall/inspect"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -527,6 +547,7 @@ route POST "/api/firewall/inspect"
         res.free()
     }
     if strContains(res.asStr(), "\"allowed\":false") {
+        let _warn = webLogWarn("POST /api/firewall/inspect blocked prompt/tool request")
         let _s = webSetRespStatus(403)
     }
     send res.asStr() to console
@@ -539,6 +560,7 @@ route POST "/api/firewall/egress"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -551,6 +573,7 @@ route POST "/api/firewall/egress"
         res.free()
     }
     if strContains(res.asStr(), "\"allowed\":false") {
+        let _warn = webLogWarn("POST /api/firewall/egress blocked unsafe target URL")
         let _s = webSetRespStatus(403)
     }
     send res.asStr() to console
@@ -575,6 +598,7 @@ route POST "/api/notary/seal"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -600,6 +624,7 @@ route POST "/api/notary/verify"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -638,6 +663,7 @@ route POST "/api/risk/check"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -707,6 +733,7 @@ route POST "/api/triage/index"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -757,6 +784,7 @@ route POST "/api/vault/rotate"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return
@@ -780,6 +808,7 @@ route POST "/api/webhook/verify"
     let dbPath = getAgentDbPath()
     let body = webReqBody()
     if jsonValidate(body) != 1 {
+        let _err = webLogError("HTTP POST rejected invalid JSON body")
         let _s = webSetRespStatus(400)
         send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
         return

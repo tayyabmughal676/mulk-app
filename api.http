@@ -473,5 +473,8 @@ Content-Type: application/json
 ### 54. UC-7 TinyML Quantized INT8/INT4 Anomaly Kernel + BF16 Roundtrip + SIMD/GPU Report
 GET {{baseUrl}}/api/tinyml/score?f0=95&f1=80&f2=90&f3=60&threshold=65
 
+### 55. alpha.7 Rolling HTTP Metrics, Error Counts & Slow-Request Telemetry (`mulk.web.webStatsJson`)
+GET {{baseUrl}}/api/stats
+
 
 

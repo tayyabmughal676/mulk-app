@@ -1,6 +1,6 @@
 # mulk_app (Zero-Trust Mulk Reference Suite · `UC-0` to `UC-7`)
 
-End-to-end showcase application written in **Mulk Edition `2027`** (`mulk 0.1.0-alpha.6`, zero external dependencies) demonstrating strictly-free OpenRouter AI agents, multi-agent StateGraph orchestration, AI firewalls, Post-Quantum notarization, deterministic pre-trade risk engines, hard real-time watchdogs, offline Edge Micro-RAG, constant-time webhook verification, and quantized TinyML anomaly kernels.
+End-to-end showcase application written in **Mulk Edition `2027`** (`mulk 0.1.0-alpha.7`, zero external dependencies) demonstrating strictly-free OpenRouter AI agents, multi-agent StateGraph orchestration, AI firewalls (with `webContainsNormalized`), Post-Quantum notarization, deterministic pre-trade risk engines, hard real-time watchdogs, offline Edge Micro-RAG, constant-time webhook verification, quantized TinyML anomaly kernels, and `alpha.7` structured HTTP logging/metrics (`webLog*`, `webStatsJson`).
 
 ## Modules & Use Cases (`15` `.mlk` Files, `34` OpenAPI Paths)
 - **UC-0 (AI Agent & Umrah StateGraph):** [`src/agent.mlk`](src/agent.mlk), [`src/openrouter.mlk`](src/openrouter.mlk), [`src/workflow.mlk`](src/workflow.mlk), [`src/ui.mlk`](src/ui.mlk) — Strict `:free`-only OpenRouter routing, 10 local tools, Hybrid RAG, cyclic CrewAI/LangGraph Umrah sales workflow, HITL approval, and Post-Quantum booking receipts.
@@ -16,13 +16,16 @@ End-to-end showcase application written in **Mulk Edition `2027`** (`mulk 0.1.0-
 ## Quick Start
 ```bash
 export OPENROUTER_API_KEY="sk-or-v1-..."   # optional for offline UC-1..UC-7
-# Use --workers=1 when serving SQLite routes on alpha.6 (see Bug 14 in feedback-bug.md)
-~/.mulk/bin/mulk serve src/main.mlk --port=8080 --workers=1
+# Multi-worker SQLite serve with alpha.7 structured JSON logging & slow-request tracking:
+~/.mulk/bin/mulk serve src/main.mlk --port=8080 --workers=4 --log=json --slow-ms=250
+# Live hot-reload dev mode:
+~/.mulk/bin/mulk serve src/main.mlk --port=8080 --watch --log=console
+# Rolling HTTP metrics endpoint: GET /api/stats
 # or CLI passthrough:
 ~/.mulk/bin/mulk run src/main.mlk -- --runs
 AGENT_MODE=bench ~/.mulk/bin/mulk run src/main.mlk
 ```
-All `54` HTTP requests are ready in [`api.http`](api.http). See [`use-cases.md`](use-cases.md) for the roadmap/examples and [`feedback-bug.md`](feedback-bug.md) for the full `alpha.5` → `alpha.6` engineering report.
+All `55` HTTP requests are ready in [`api.http`](api.http). See [`use-cases.md`](use-cases.md) for the roadmap/examples and [`feedback-bug.md`](feedback-bug.md) for open upstream/app items.
 
 ## Verification Pipeline
 ```bash

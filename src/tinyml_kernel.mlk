@@ -1,0 +1,86 @@
+//! `src.tinyml_kernel` — UC-7 (Experimental) Edge TinyML INT8/INT4 quantized anomaly kernel, BF16 roundtrip checks, and host SIMD/GPU accelerator telemetry (`std.tensor`).
+module src.tinyml_kernel
+
+import std.tensor.{dotInt8Quad, dotInt4Packed, quantizeBf16Bits, dequantizeBf16, simdBackend, gpuBackend, onnxRuntimeAvailable}
+import std.time.clock.{monotonicNs}
+
+/// Deterministic zero-heap output of a quantized INT8 anomaly scoring kernel.
+record AnomalyKernelScore {
+    /// Raw 4-lane INT8 dot-product activation.
+    rawDot: i64
+    /// Normalized score (`0..=100`).
+    score: i64
+    /// `true` when score exceeds the configured anomaly threshold.
+    isAnomaly: bool
+}
+
+/// Executes a pure zero-heap 4-lane INT8 quantized anomaly scoring kernel (`memory: noHeap`, `allow: []`).
+func scoreAnomalyInt8(f0: i64, f1: i64, f2: i64, f3: i64, threshold: i64) -> AnomalyKernelScore
+    memory: noHeap
+    allow: []
+    ensures: result.score >= 0 && result.score <= 100
+{
+    // Learned weights favoring high temp/latency/error/vibration spikes.
+    let dot = dotInt8Quad(f0, f1, f2, f3, 3, 2, 4, 1)
+    var s = dot / 10
+    if s < 0 {
+        s = 0
+    }
+    if s > 100 {
+        s = 100
+    }
+    return AnomalyKernelScore { rawDot: dot, score: s, isAnomaly: s >= threshold }
+}
+
+/// Runs a 500-iteration quantized INT8 + INT4 + BF16 kernel micro-benchmark and emits accelerator telemetry JSON.
+func runTinyMlReportJson(f0: i64, f1: i64, f2: i64, f3: i64, threshold: i64) -> TextBuf
+    memory: heap
+    allow: [clock]
+{
+    let t0 = monotonicNs()
+    var lastScore = AnomalyKernelScore { rawDot: 0, score: 0, isAnomaly: false }
+    for i in 0..<500 {
+        lastScore = scoreAnomalyInt8(f0, f1, f2, f3, threshold)
+    }
+    let dtNs = monotonicNs() - t0
+    let int4Dot = dotInt4Packed(291, 133)
+    let bfBits = quantizeBf16Bits(1.5)
+    let bfBack = dequantizeBf16(bfBits)
+    var bfOk = false
+    if bfBack > 1.4 && bfBack < 1.6 {
+        bfOk = true
+    }
+    var out = Text.new()
+    let _1 = out.add("{\"ok\":true,\"simd_backend\":\"")
+    let _2 = out.add(simdBackend())
+    let _3 = out.add("\",\"gpu_backend\":\"")
+    let _4 = out.add(gpuBackend())
+    let _5 = out.add("\",\"onnx_available\":")
+    if onnxRuntimeAvailable() != 0 {
+        let _ot = out.add("true")
+    } else {
+        let _of = out.add("false")
+    }
+    let _6 = out.add(",\"raw_dot\":")
+    let _7 = out.addInt(lastScore.rawDot)
+    let _8 = out.add(",\"anomaly_score\":")
+    let _9 = out.addInt(lastScore.score)
+    let _10 = out.add(",\"is_anomaly\":")
+    if lastScore.isAnomaly {
+        let _at = out.add("true")
+    } else {
+        let _af = out.add("false")
+    }
+    let _11 = out.add(",\"int4_sample_dot\":")
+    let _12 = out.addInt(int4Dot)
+    let _13 = out.add(",\"bf16_roundtrip_ok\":")
+    if bfOk {
+        let _bt = out.add("true")
+    } else {
+        let _bf = out.add("false")
+    }
+    let _14 = out.add(",\"bench_500_calls_ns\":")
+    let _15 = out.addInt(dtNs)
+    let _16 = out.add("}")
+    return out
+}

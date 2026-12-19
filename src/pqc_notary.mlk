@@ -46,34 +46,6 @@ func buildCanonicalNotaryPayload(partyId: str, jurisdiction: str, escrowCents: i
     return b
 }
 
-/// Encodes up to `maxBytes` of `src` bytes as lowercase hex for compact fingerprint telemetry.
-func encodeBytesPrefixHex(src: Bytes, maxBytes: i64) -> TextBuf
-    memory: heap
-    allow: []
-{
-    var out = Text.new()
-    let n = src.len()
-    var limit = maxBytes
-    if n < limit {
-        limit = n
-    }
-    let bsHex = Bytes.new()
-    always {
-        bsHex.free()
-    }
-    bsHex.addStr("0123456789abcdef")
-    var i: i64 = 0
-    while i < limit {
-        let v = src.get(i)
-        let hi = (v / 16) % 16
-        let lo = v % 16
-        let _h = out.addByte(bsHex.get(hi))
-        let _l = out.addByte(bsHex.get(lo))
-        i = i + 1
-    }
-    return out
-}
-
 /// Derives the local AEAD sealing key for compliance escrow envelopes (`[E0510]` secret verified).
 ///
 /// # Security
@@ -82,7 +54,7 @@ func deriveNotarySealKey(partyId: str) -> str
     memory: heap
     allow: [env]
 {
-    let secret rawKey: str = envString("OPENROUTER_API_KEY", "mulk-pqc-notary-dev-key")
+    let secret rawKey: str = envString("NOTARY_MASTER_KEY", "mulk-pqc-notary-dev-key")
     var domain = Text.new()
     always {
         domain.free()
@@ -171,10 +143,10 @@ func sealNotaryEscrowReceiptJson(dbPath: str, partyId: str, jurisdiction: str, e
     let proof: NotaryProof = proofRes.value
     let notaryId = muidNewTyped("ntry")
     let sealKey = deriveNotarySealKey(partyId)
-    let nonce12 = "ntry-aead-12"
+    let nonce12 = muidNewTyped("nn")
     let aeadHex = chachaSealStr(sealKey, nonce12, proof.sha3HexDigest)
     let scitt = webScittReceipt("pqc_notary", proof.sha256HexDigest)
-    // Keep persisted row strictly < 440 bytes so sqliteFindVal (512-byte cap) never truncates.
+    // Persisted compact receipt JSON (alpha.6 supports dynamic sqliteFindVal buffers).
     var compactState = Text.new()
     always {
         compactState.free()
@@ -189,10 +161,11 @@ func sealNotaryEscrowReceiptJson(dbPath: str, partyId: str, jurisdiction: str, e
     let _c8 = compactState.addInt(escrowCents)
     let _c9 = compactState.add(",\"sha3\":\"")
     let _c10 = compactState.add(proof.sha3HexDigest)
-    let _c11 = compactState.add("\",\"aead\":\"")
+    let _c11 = compactState.add("\",\"nonce\":\"")
+    let _c12a = appendJsonEscaped(nonce12, edit compactState)
+    let _c12b = compactState.add("\",\"aead\":\"")
     let _c12 = appendJsonEscaped(aeadHex, edit compactState)
     let _c13 = compactState.add("\"}")
-    let _init = initAgentState(dbPath)
     var curIdx = dbGetValue(dbPath, "notary_meta", "receipts_index", "")
     var nextIdx = appendUniqueIndexKey(curIdx.asStr(), notaryId)
     always {
@@ -270,13 +243,14 @@ func verifyNotaryReceiptJson(dbPath: str, notaryId: str, partyId: str, jurisdict
     }
     let candSha3 = sha3Digest256Hex(canon.asStr())
     let storedSha3 = jsonGetStr(raw, "sha3")
+    let storedNonce = jsonGetStr(raw, "nonce")
     let storedAead = jsonGetStr(raw, "aead")
     let storedCents = jsonGetI64(raw, "cents", -1)
     let storedParty = jsonGetStr(raw, "party")
     let storedJur = jsonGetStr(raw, "jur")
     let sha3Match = strEq(candSha3, storedSha3) && strEq(partyId, storedParty) && strEq(jur.asStr(), storedJur) && escrowCents == storedCents
     let sealKey = deriveNotarySealKey(partyId)
-    let aeadMatch = chachaOpenVerifyStr(sealKey, "ntry-aead-12", storedAead, candSha3)
+    let aeadMatch = strLen(storedNonce) > 0 && chachaOpenVerifyStr(sealKey, storedNonce, storedAead, candSha3)
     let verified = sha3Match && aeadMatch
     let dtUs = (monotonicNs() - t0) / 1000
     let _1 = out.add("{\"ok\":true,\"notary_id\":\"")

@@ -12,6 +12,10 @@ import src.workflow.{computeUmrahQuote, qualifyUmrahLead, evaluateVisaCompliance
 import src.firewall.{inspectPromptAndToolFirewallNoHeap, inspectPromptAndToolFirewall, inspectUrlEgress, isToolAllowedInProfile, runFirewallInspectionJson, runEgressGuardJson, listFirewallEventsJson}
 import src.pqc_notary.{notarizeComplianceCanonical, sealNotaryEscrowReceiptJson, verifyNotaryReceiptJson, listNotaryReceiptsJson}
 import src.risk_engine.{evaluatePreTradeRisk, benchRiskBreakerSpscNs, runRiskCheckJson, runRiskBenchmarkJson, listRiskEventsJson}
+import src.rt_watchdog.{evalTelemetryFrame, runWatchdogLoopNoHeap, runWatchdogBurstJson}
+import src.edge_rag.{scoreSecurityLogLine, ingestTriageLogJson, searchTriageHybridJson, listTriageLogsJson}
+import src.webhook_broker.{signWebhookPayload, rotateWebhookSecretJson, verifyWebhookConstantTimeJson}
+import src.tinyml_kernel.{scoreAnomalyInt8, runTinyMlReportJson}
 import src.ui.{renderDashboardHtml}
 
 test "strict free-only guard rejects paid models everywhere"
@@ -415,54 +419,98 @@ test "uc3 deterministic pre-trade risk circuit breaker prevents overflow, fat-fi
     let _rm1 = deleteFile(db)
 }
 
-test "uc3 deterministic pre-trade risk circuit breaker prevents overflow, fat-finger, and limit breaches"
+test "uc4 rt watchdog escalates injected faults deterministically with bounded loops"
+    allow: [clock]
+{
+    let nom = evalTelemetryFrame(0, 52000, 12200, 12, 10, 500, 0)
+    assert(nom.healthy)
+    assertEq(nom.stateCode, 0)
+    let em = evalTelemetryFrame(5, 109000, 9500, 72, 12, 500, 2)
+    assert(!em.healthy)
+    assertEq(em.stateCode, 3)
+    let lastNom = runWatchdogLoopNoHeap(50, -1, 500)
+    assert(lastNom.healthy)
+    let lastFault = runWatchdogLoopNoHeap(50, 47, 500)
+    assertEq(lastFault.stateCode, 3)
+    var j = runWatchdogBurstJson(40, -1, 500)
+    assert(jsonValidate(j.asStr()))
+    assert(strContains(j.asStr(), "\"final_state\":\"NOMINAL\""))
+    j.free()
+}
+
+test "uc5 edge micro-rag uses alpha6 prepared sqlite cursors, bm25, and vector search"
+    allow: [fs, clock]
+{
+    assert(scoreSecurityLogLine("CRITICAL", "unauthorized ssrf tamper") >= 90)
+    let db = ".mulk-cache/test_uc5_edge_rag.db"
+    let _rm0 = deleteFile(db)
+    var l1 = ingestTriageLogJson(db, "CRITICAL", "waf", "Blocked unauthorized SSRF metadata probe to 169.254.169.254")
+    assert(jsonValidate(l1.asStr()))
+    assert(strContains(l1.asStr(), "\"ok\":true"))
+    l1.free()
+    var l2 = ingestTriageLogJson(db, "WARN", "auth", "Elevated latency on token verification endpoint")
+    assert(jsonValidate(l2.asStr()))
+    l2.free()
+    var rows = listTriageLogsJson(db)
+    assert(jsonValidate(rows.asStr()))
+    assert(strContains(rows.asStr(), "SSRF metadata probe"))
+    rows.free()
+    var h = searchTriageHybridJson(db, "ssrf metadata", 3)
+    assert(jsonValidate(h.asStr()))
+    assert(strContains(h.asStr(), "\"offline_zero_net\":true"))
+    assert(strContains(h.asStr(), "\"docs_scanned\":2"))
+    h.free()
+    let _rm1 = deleteFile(db)
+}
+
+test "uc6 webhook broker verifies hmac in constant time with key rotation and unique nonces"
     allow: [fs, env, clock]
 {
-    let okV = evaluatePreTradeRisk(50, 10050, 10000, 200000, 5000000, 20000000, 250, false)
-    assert(okV.approved)
-    assertEq(okV.rejectCode, 0)
-    assertEq(okV.notionalCents, 502500)
-    assertEq(okV.deviationBps, 50)
-    assertEq(okV.projectedPositionCents, 702500)
-    // Extreme qty triggers checkedMul overflow guard cleanly (rejectCode 2)
-    let ovV = evaluatePreTradeRisk(90000000000000, 900000, 900000, 0, 5000000, 20000000, 250, false)
-    assert(!ovV.approved)
-    assertEq(ovV.rejectCode, 2)
-    // Fat-finger price deviation (+15% vs +2.5% band -> rejectCode 3)
-    let ffV = evaluatePreTradeRisk(10, 11500, 10000, 0, 5000000, 20000000, 250, false)
-    assert(!ffV.approved)
-    assertEq(ffV.rejectCode, 3)
-    assertEq(ffV.deviationBps, 1500)
-    // Single order notional cap breach (rejectCode 4)
-    let capV = evaluatePreTradeRisk(1000, 10000, 10000, 0, 5000000, 50000000, 250, false)
-    assert(!capV.approved)
-    assertEq(capV.rejectCode, 4)
-    // Position concentration limit breach (rejectCode 5)
-    let concV = evaluatePreTradeRisk(100, 10000, 10000, 19500000, 5000000, 20000000, 250, false)
-    assert(!concV.approved)
-    assertEq(concV.rejectCode, 5)
-    // Kill switch (rejectCode 6) & invalid zero qty (rejectCode 1)
-    assertEq(evaluatePreTradeRisk(10, 10000, 10000, 0, 5000000, 20000000, 250, true).rejectCode, 6)
-    assertEq(evaluatePreTradeRisk(0, 10000, 10000, 0, 5000000, 20000000, 250, false).rejectCode, 1)
-    // 1000-order noHeap + SPSC ring burst
-    assert(benchRiskBreakerSpscNs(1000) >= 0)
-    var bJson = runRiskBenchmarkJson()
-    assert(jsonValidate(bJson.asStr()))
-    assert(strContains(bJson.asStr(), "\"orders\":1000"))
-    bJson.free()
-    let db = ".mulk-cache/test_uc3_risk.db"
+    let db = ".mulk-cache/test_uc6_webhook.db"
     let _rm0 = deleteFile(db)
-    var r1 = runRiskCheckJson(db, "MSFT", "BUY", 20, 42000, 41950, 100000, 5000000, 20000000, 250, false)
+    var r1 = rotateWebhookSecretJson(db, "stripe", "whsec_old_secret_2026")
     assert(jsonValidate(r1.asStr()))
-    assert(strContains(r1.asStr(), "\"approved\":true"))
-    assert(strContains(r1.asStr(), "\"spsc_telemetry_ok\":true"))
+    assertEq(jsonGetI64(r1.asStr(), "key_version", 0), 1)
     r1.free()
-    var r2 = runRiskCheckJson(db, "MSFT", "BUY", 90000000000000, 420000, 420000, 0, 5000000, 20000000, 250, false)
-    assert(strContains(r2.asStr(), "ARITHMETIC_OVERFLOW"))
+    var r2 = rotateWebhookSecretJson(db, "stripe", "whsec_new_secret_2027")
+    assert(jsonValidate(r2.asStr()))
+    assertEq(jsonGetI64(r2.asStr(), "key_version", 0), 2)
+    assert(strContains(r2.asStr(), "\"previous_slot_retained\":true"))
     r2.free()
-    var evs = listRiskEventsJson(db)
-    assert(jsonValidate(evs.asStr()))
-    assert(strContains(evs.asStr(), "ARITHMETIC_OVERFLOW"))
-    evs.free()
+    var sigActiveBuf = Text.new()
+    var sigPrevBuf = Text.new()
+    always {
+        sigActiveBuf.free()
+        sigPrevBuf.free()
+    }
+    let _sa = sigActiveBuf.add(signWebhookPayload("whsec_new_secret_2027", "1766000000", "event=charge.succeeded"))
+    let _sp = sigPrevBuf.add(signWebhookPayload("whsec_old_secret_2026", "1766000000", "event=charge.succeeded"))
+    var vAct = verifyWebhookConstantTimeJson(db, "stripe", "1766000000", "event=charge.succeeded", sigActiveBuf.asStr(), "whsec_new_secret_2027", "whsec_old_secret_2026")
+    assert(strContains(vAct.asStr(), "\"verified\":true"))
+    assertEq(jsonGetI64(vAct.asStr(), "matched_slot", 0), 1)
+    assert(strContains(vAct.asStr(), "\"aead_active_key_match\":true"))
+    vAct.free()
+    var vPrev = verifyWebhookConstantTimeJson(db, "stripe", "1766000000", "event=charge.succeeded", sigPrevBuf.asStr(), "whsec_new_secret_2027", "whsec_old_secret_2026")
+    assert(strContains(vPrev.asStr(), "\"verified\":true"))
+    assertEq(jsonGetI64(vPrev.asStr(), "matched_slot", 0), 2)
+    vPrev.free()
+    var vBad = verifyWebhookConstantTimeJson(db, "stripe", "1766000000", "event=charge.succeeded", "deadbeef", "whsec_new_secret_2027", "whsec_old_secret_2026")
+    assert(strContains(vBad.asStr(), "\"verified\":false"))
+    assertEq(jsonGetI64(vBad.asStr(), "matched_slot", -1), 0)
+    vBad.free()
     let _rm1 = deleteFile(db)
+}
+
+test "uc7 tinyml quantized int8 anomaly kernel and bf16 roundtrip verify"
+    allow: [clock]
+{
+    let low = scoreAnomalyInt8(5, 5, 5, 5, 65)
+    assert(!low.isAnomaly)
+    let hi = scoreAnomalyInt8(95, 80, 90, 60, 65)
+    assert(hi.isAnomaly)
+    var rep = runTinyMlReportJson(95, 80, 90, 60, 65)
+    assert(jsonValidate(rep.asStr()))
+    assert(strContains(rep.asStr(), "\"bf16_roundtrip_ok\":true"))
+    assert(strContains(rep.asStr(), "\"is_anomaly\":true"))
+    rep.free()
 }

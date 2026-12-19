@@ -197,7 +197,7 @@ func runRiskCheckJson(dbPath: str, symbol: str, side: str, qty: i64, limitPriceC
     let _m9 = msg.addInt(v.notionalCents)
     let sha256 = sha256Hex(msg.asStr())
     let scitt = webScittReceipt("pretrade_risk", sha256)
-    let secret auditKey: str = envString("OPENROUTER_API_KEY", "mulk-risk-breaker-key")
+    let secret auditKey: str = envString("RISK_HMAC_KEY", "mulk-risk-breaker-key")
     let hmac = signRiskVerdictHmac(secret auditKey, msg.asStr())
     // Compact < 420-byte SQLite audit record (stays safely below 512-byte sqliteFindVal limit).
     var row = Text.new()
@@ -223,7 +223,6 @@ func runRiskCheckJson(dbPath: str, symbol: str, side: str, qty: i64, limitPriceC
     let _r12 = row.add(",\"dev_bps\":")
     let _r13 = row.addInt(v.deviationBps)
     let _r14 = row.add("}")
-    let _init = initAgentState(dbPath)
     var curIdx = dbGetValue(dbPath, "risk_meta", "events_index", "")
     var nextIdx = appendUniqueIndexKey(curIdx.asStr(), eventId)
     always {

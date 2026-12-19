@@ -416,5 +416,62 @@ GET {{baseUrl}}/api/risk/bench
 ### 45. UC-3 List Persisted Pre-Trade Risk Audit Events
 GET {{baseUrl}}/api/risk/events
 
+### 46. UC-4 Real-Time Watchdog Nominal Run (Bounded `noHeap` + SPSC Ring + Custom Response Header)
+GET {{baseUrl}}/api/watchdog/run?ticks=100&fault_at=-1&budget_us=500
+
+### 47. UC-4 Real-Time Watchdog Fault Injection (Triggers `EMERGENCY_STOP`)
+GET {{baseUrl}}/api/watchdog/run?ticks=100&fault_at=97&budget_us=500
+
+### 48. UC-5 Edge Micro-RAG: Ingest Critical Security Log (`alpha.6` Prepared SQLite Statement)
+POST {{baseUrl}}/api/triage/index
+Content-Type: application/json
+
+{
+  "severity": "CRITICAL",
+  "source": "waf",
+  "message": "Blocked unauthorized SSRF metadata probe targeting 169.254.169.254"
+}
+
+### 49. UC-5 Edge Micro-RAG: Ingest Auth Warning Log
+POST {{baseUrl}}/api/triage/index
+Content-Type: application/json
+
+{
+  "severity": "WARN",
+  "source": "auth",
+  "message": "Repeated HMAC signature mismatch detected on webhook endpoint"
+}
+
+### 50. UC-5 Edge Micro-RAG: Offline Parallel Hybrid Search (`BM25` + `Cosine VectorDB` `MVEC1`)
+GET {{baseUrl}}/api/triage/query?q=ssrf%20metadata&limit=5
+
+### 51. UC-5 Edge Micro-RAG: List Relational `triage_logs` via Prepared `SELECT` Cursor
+GET {{baseUrl}}/api/triage/logs
+
+### 52. UC-6 Secret Broker: Rotate Webhook Signing Key into AEAD Storage (Unique Nonce)
+POST {{baseUrl}}/api/vault/rotate
+Content-Type: application/json
+
+{
+  "provider": "stripe",
+  "new_secret": "whsec_rotated_mulk_2027"
+}
+
+### 53. UC-6 Webhook Verifier: Constant-Time HMAC Check (`pqBytesCtEq` + `ctSelectU64`)
+POST {{baseUrl}}/api/webhook/verify
+Content-Type: application/json
+
+{
+  "provider": "stripe",
+  "timestamp": "1766000000",
+  "payload": "event=charge.succeeded",
+  "signature_hex": "replace_with_hmac_sha256_hex",
+  "active_key": "whsec_rotated_mulk_2027",
+  "prev_key": ""
+}
+
+### 54. UC-7 TinyML Quantized INT8/INT4 Anomaly Kernel + BF16 Roundtrip + SIMD/GPU Report
+GET {{baseUrl}}/api/tinyml/score?f0=95&f1=80&f2=90&f3=60&threshold=65
+
 
 

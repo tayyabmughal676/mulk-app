@@ -1,0 +1,169 @@
+//! `src.rt_watchdog` — UC-4 Hard Real-Time Robotics, Drone & Industrial Telemetry Watchdog (`memory: noHeap`, bounded loops, lock-free SPSC ring, and deterministic fault escalation).
+module src.rt_watchdog
+
+import std.sync.{ringOpen, ringPush, ringPop, ringClose}
+import std.time.clock.{monotonicNs}
+import src.security_rt.{computeSlaScore}
+
+/// Deterministic zero-heap output of a single control-loop watchdog tick.
+record WatchdogTickResult {
+    /// Tick sequence number (`0..N`).
+    tick: i64
+    /// `true` when telemetry stays within safe operational bounds.
+    healthy: bool
+    /// Safety state (`0=NOMINAL`, `1=WARN_DERATE`, `2=SAFE_HOLD`, `3=EMERGENCY_STOP`).
+    stateCode: i64
+    /// Fault bitmask (`1=OVERTEMP`, `2=UNDERVOLT`, `4=VIBRATION`, `8=DEADLINE_MISS`, `16=INVALID_SENSOR`).
+    faultMask: i64
+    /// Deterministic timing SLA score (`0..=100`).
+    slaScore: i64
+}
+
+/// Converts watchdog state code (`0..=3`) to canonical safety label (`memory: noHeap`, `allow: []`).
+func watchdogStateLabel(code: i64) -> str
+    memory: noHeap
+    allow: []
+{
+    if code == 0 {
+        return "NOMINAL"
+    }
+    if code == 1 {
+        return "WARN_DERATE"
+    }
+    if code == 2 {
+        return "SAFE_HOLD"
+    }
+    return "EMERGENCY_STOP"
+}
+
+/// Evaluates one deterministic drone/industrial sensor frame with zero heap allocation (`memory: noHeap`, `allow: []`).
+func evalTelemetryFrame(tick: i64, tempMilliC: i64, voltMilliV: i64, vibMmS: i64, elapsedUs: i64, budgetUs: i64, consecutiveFaults: i64) -> WatchdogTickResult
+    memory: noHeap
+    allow: []
+    requires: budgetUs > 0 && elapsedUs >= 0 && consecutiveFaults >= 0
+    ensures: result.stateCode >= 0 && result.stateCode <= 3 && result.slaScore >= 0 && result.slaScore <= 100
+{
+    var mask: i64 = 0
+    if tempMilliC < -40000 || tempMilliC > 150000 || voltMilliV < 0 || vibMmS < 0 {
+        mask = mask + 16
+    }
+    if tempMilliC > 85000 {
+        mask = mask + 1
+    }
+    if voltMilliV < 10800 {
+        mask = mask + 2
+    }
+    if vibMmS > 45 {
+        mask = mask + 4
+    }
+    let sla = computeSlaScore(elapsedUs, budgetUs)
+    if elapsedUs > budgetUs {
+        mask = mask + 8
+    }
+    let healthy = mask == 0
+    var state: i64 = 0
+    if !healthy {
+        if (mask >= 16) || (consecutiveFaults >= 2) || (tempMilliC > 105000) || (voltMilliV < 9600) {
+            state = 3
+        } else {
+            if consecutiveFaults == 1 || sla < 50 {
+                state = 2
+            } else {
+                state = 1
+            }
+        }
+    }
+    return WatchdogTickResult { tick: tick, healthy: healthy, stateCode: state, faultMask: mask, slaScore: sla }
+}
+
+/// Runs `ticks` bounded real-time control evaluations pushing fault telemetry into a lock-free SPSC ring (`memory: noHeap`, `allow: [clock]`).
+func runWatchdogLoopNoHeap(ticks: i64, injectFaultAt: i64, budgetUs: i64) -> WatchdogTickResult
+    memory: noHeap
+    allow: [clock]
+    requires: ticks >= 1 && ticks <= 500 && budgetUs > 0
+    ensures: result.stateCode >= 0 && result.stateCode <= 3
+{
+    let ring = ringOpen()
+    var last = WatchdogTickResult { tick: 0, healthy: true, stateCode: 0, faultMask: 0, slaScore: 100 }
+    var streak: i64 = 0
+    for i in 0..<500 {
+        if i < ticks {
+            let t0 = monotonicNs()
+            var temp: i64 = 52000 + (i % 7) * 500
+            var volt: i64 = 12200 - (i % 5) * 80
+            var vib: i64 = 12 + (i % 4) * 2
+            if injectFaultAt >= 0 && i >= injectFaultAt && i < injectFaultAt + 3 {
+                temp = 109000
+                volt = 9500
+                vib = 72
+            }
+            let elapsedUs = (monotonicNs() - t0) / 1000
+            let res = evalTelemetryFrame(i, temp, volt, vib, elapsedUs, budgetUs, streak)
+            if res.healthy {
+                streak = 0
+            } else {
+                streak = streak + 1
+            }
+            if ring > 0 {
+                let packed = (res.stateCode * 100) + res.faultMask
+                let _p = ringPush(ring, packed)
+                let _pop = ringPop(ring, 0)
+            }
+            last = res
+        }
+    }
+    if ring > 0 {
+        let _cl = ringClose(ring)
+    }
+    return last
+}
+
+/// Runs a bounded watchdog simulation burst and formats structured JSON telemetry report.
+func runWatchdogBurstJson(ticks: i64, injectFaultAt: i64, budgetUs: i64) -> TextBuf
+    memory: heap
+    allow: [clock]
+{
+    var safeTicks = ticks
+    if safeTicks < 1 {
+        safeTicks = 1
+    }
+    if safeTicks > 500 {
+        safeTicks = 500
+    }
+    var safeBudget = budgetUs
+    if safeBudget < 10 {
+        safeBudget = 500
+    }
+    let t0 = monotonicNs()
+    let last = runWatchdogLoopNoHeap(safeTicks, injectFaultAt, safeBudget)
+    let dtNs = monotonicNs() - t0
+    var perTickNs: i64 = 0
+    if safeTicks > 0 {
+        perTickNs = dtNs / safeTicks
+    }
+    var out = Text.new()
+    let _1 = out.add("{\"ok\":true,\"memory_policy\":\"noHeap\",\"bounded_ticks\":")
+    let _2 = out.addInt(safeTicks)
+    let _3 = out.add(",\"inject_fault_at\":")
+    let _4 = out.addInt(injectFaultAt)
+    let _5 = out.add(",\"final_state\":\"")
+    let _6 = out.add(watchdogStateLabel(last.stateCode))
+    let _7 = out.add("\",\"state_code\":")
+    let _8 = out.addInt(last.stateCode)
+    let _9 = out.add(",\"healthy\":")
+    if last.healthy {
+        let _ht = out.add("true")
+    } else {
+        let _hf = out.add("false")
+    }
+    let _10 = out.add(",\"fault_mask\":")
+    let _11 = out.addInt(last.faultMask)
+    let _12 = out.add(",\"sla_score\":")
+    let _13 = out.addInt(last.slaScore)
+    let _14 = out.add(",\"total_ns\":")
+    let _15 = out.addInt(dtNs)
+    let _16 = out.add(",\"ns_per_tick\":")
+    let _17 = out.addInt(perTickNs)
+    let _18 = out.add("}")
+    return out
+}

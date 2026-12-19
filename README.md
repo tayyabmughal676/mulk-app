@@ -1,39 +1,36 @@
-# mulk_app (MulkAgent · Strict Free-Only OpenRouter)
+# mulk_app (Zero-Trust Mulk Reference Suite · `UC-0` to `UC-7`)
 
-End-to-end zero-trust AI agent application written in Mulk (Edition `2027`) using the OpenRouter API with **strict free-models-only enforcement**, live model discovery & switching, SQLite persistence, Okapi BM25 RAG, MUID-256 PQ + SHA-256/SCITT audit receipts, and a multi-tab Web Console.
+End-to-end showcase application written in **Mulk Edition `2027`** (`mulk 0.1.0-alpha.6`, zero external dependencies) demonstrating strictly-free OpenRouter AI agents, multi-agent StateGraph orchestration, AI firewalls, Post-Quantum notarization, deterministic pre-trade risk engines, hard real-time watchdogs, offline Edge Micro-RAG, constant-time webhook verification, and quantized TinyML anomaly kernels.
 
-## Key Features
-- **Strict Free-Only Policy ($0.00):** Only `"openrouter/free"` or `":free"` models with `"0"` prompt/completion pricing are permitted — enforced across model validation ([`src/lib.mlk`](src/lib.mlk)), live OpenRouter catalog verification ([`src/openrouter.mlk`](src/openrouter.mlk)), HTTP routes (`403` on paid models), and the HTTPS transport call boundary.
-- **Live Model Selection & Auto-Fallback:** Fetches OpenRouter's live catalog (`GET /api/v1/models`), filters to free models by keyword and context length, persists selection in SQLite, and automatically falls back to another `:free` model on upstream step-0 failures.
-- **10 Local Agent Tools (`ToolKind` + `match`):** `calc` (checked multi-term arithmetic with parentheses), `time`, `memory_save`, `memory_get`, `memory_list`, `kb_add`, `kb_search` (Okapi BM25), `web_fetch` (SSRF-guarded + auto-indexed into KB), `models`, and `hash` (SHA-256).
-- **Multi-Turn Sessions & Crypto Receipts:** Bounded SQLite session history + per-run `MUID-256 PQ` ID, SHA-256 digest, and `SCITT` receipt.
+## Modules & Use Cases (`15` `.mlk` Files, `34` OpenAPI Paths)
+- **UC-0 (AI Agent & Umrah StateGraph):** [`src/agent.mlk`](src/agent.mlk), [`src/openrouter.mlk`](src/openrouter.mlk), [`src/workflow.mlk`](src/workflow.mlk), [`src/ui.mlk`](src/ui.mlk) — Strict `:free`-only OpenRouter routing, 10 local tools, Hybrid RAG, cyclic CrewAI/LangGraph Umrah sales workflow, HITL approval, and Post-Quantum booking receipts.
+- **UC-1 (AI Agent Firewall & SSRF Guard):** [`src/firewall.mlk`](src/firewall.mlk) — Pure `noHeap` prompt-injection/exfil/tool-sandbox rules + anti-spoof URL egress guard + HMAC/SCITT audit log.
+- **UC-2 (Post-Quantum Notary & Escrow):** [`src/pqc_notary.mlk`](src/pqc_notary.mlk) — Live `ML-KEM-768` + `ML-DSA-65` + `SHA3-256` + inline 1-byte tamper self-check + per-receipt nonce ChaCha20-Poly1305 AEAD envelopes.
+- **UC-3 (Pre-Trade Risk Circuit Breaker):** [`src/risk_engine.mlk`](src/risk_engine.mlk) — `noHeap` `checkedMul`/`checkedAdd` order validation, fat-finger bands, concentration caps, and lock-free SPSC telemetry (`12 ns`/order burst).
+- **UC-4 (Real-Time Telemetry Watchdog):** [`src/rt_watchdog.mlk`](src/rt_watchdog.mlk) — Bounded `for` loops, `noHeap` fault escalation, SPSC packing, `webSetRespHeader`, verified via `mulk sim`.
+- **UC-5 (Offline Edge Micro-RAG & Log Triage):** [`src/edge_rag.mlk`](src/edge_rag.mlk) — `alpha.6` prepared SQLite `SELECT` cursors (`triage_logs`), Okapi BM25, Cosine VectorDB (`MVEC1`), zero network capability.
+- **UC-6 (Constant-Time Webhook Broker):** [`src/webhook_broker.mlk`](src/webhook_broker.mlk) — `secret` taint (`[E0510]`), `pqBytesCtEq`, branchless `ctSelectU64` slot selection, unique-nonce AEAD key rotation.
+- **UC-7 (TinyML INT8/INT4 Anomaly Kernel):** [`src/tinyml_kernel.mlk`](src/tinyml_kernel.mlk) — `std.tensor` quantized INT8/INT4 dot products, BF16 roundtrip, `neon` SIMD & `metal` GPU detection, `mulk quant`.
+- **Core Pure Helpers, Crypto & Server:** [`src/lib.mlk`](src/lib.mlk), [`src/security_rt.mlk`](src/security_rt.mlk), [`src/main.mlk`](src/main.mlk), [`tests/main_test.mlk`](tests/main_test.mlk).
 
 ## Quick Start
-1. Set `OPENROUTER_API_KEY` in `.env` or export it in your shell:
-   ```bash
-   export OPENROUTER_API_KEY="sk-or-v1-..."
-   ```
-2. Start the live Web Console & API on `http://127.0.0.1:8080`:
-   ```bash
-   AGENT_MODE=serve mulk run src/main.mlk
-   # or:
-   MULK_HTTP_PORT=8080 mulk run src/main.mlk
-   ```
-3. Run CLI actions directly with `mulk run src/main.mlk`:
-   ```bash
-   AGENT_MODE=models AGENT_QUERY=qwen AGENT_MIN_CTX=131072 mulk run src/main.mlk
-   AGENT_MODE=select AGENT_MODEL=openrouter/free mulk run src/main.mlk
-   AGENT_PROMPT="Calculate (4829 + 171) * 19 using calc" mulk run src/main.mlk
-   AGENT_MODE=kb_search AGENT_QUERY="mulk" mulk run src/main.mlk
-   AGENT_MODE=runs mulk run src/main.mlk
-   ```
-
-## Verification Commands
 ```bash
-mulk approve --check
-mulk fmt --check src/main.mlk src/lib.mlk src/openrouter.mlk src/agent.mlk src/ui.mlk tests/main_test.mlk
-mulk doc --check src/main.mlk src/lib.mlk src/openrouter.mlk src/agent.mlk src/ui.mlk
-mulk check --diag=json src/main.mlk
-mulk test --diag=json .
-mulk audit --diag=json src/main.mlk
+export OPENROUTER_API_KEY="sk-or-v1-..."   # optional for offline UC-1..UC-7
+# Use --workers=1 when serving SQLite routes on alpha.6 (see Bug 14 in feedback-bug.md)
+~/.mulk/bin/mulk serve src/main.mlk --port=8080 --workers=1
+# or CLI passthrough:
+~/.mulk/bin/mulk run src/main.mlk -- --runs
+AGENT_MODE=bench ~/.mulk/bin/mulk run src/main.mlk
+```
+All `54` HTTP requests are ready in [`api.http`](api.http). See [`use-cases.md`](use-cases.md) for the roadmap/examples and [`feedback-bug.md`](feedback-bug.md) for the full `alpha.5` → `alpha.6` engineering report.
+
+## Verification Pipeline
+```bash
+~/.mulk/bin/mulk approve --check
+~/.mulk/bin/mulk fmt --check src/*.mlk tests/main_test.mlk
+~/.mulk/bin/mulk doc --check src/*.mlk
+~/.mulk/bin/mulk check --diag=json src/main.mlk
+~/.mulk/bin/mulk test --diag=json .
+~/.mulk/bin/mulk lint
+~/.mulk/bin/mulk audit --diag=json src/main.mlk
 ```

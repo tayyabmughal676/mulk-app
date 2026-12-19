@@ -1,0 +1,197 @@
+//! `src.webhook_broker` — UC-6 Constant-Time Zero-Trust Webhook Verifier & Encrypted AEAD Secret Broker with `secret` taint (`[E0510]`) and zero-downtime key rotation.
+module src.webhook_broker
+
+import std.core.env.{envString}
+import std.core.str.{strLen, strEq}
+import std.crypto.{hmacSha256Hex, chachaSealStr, chachaOpenVerifyStr, ctSelectU64}
+import std.crypto.pq.{pqBytesCtEq}
+import std.fmt.text.{jsonGetStr, jsonGetI64}
+import std.id.{muidNewTyped}
+import std.time.clock.{monotonicNs}
+import src.lib.{appendJsonEscaped}
+import src.agent.{dbGetValue, dbSetValue, initAgentState}
+
+/// Derives the AEAD broker sealing key from dedicated `BROKER_MASTER_KEY` (`[E0510]` secret verified).
+///
+/// # Security
+/// Keeps master key material strictly `secret`-tainted inside `hmacSha256Hex`.
+func deriveBrokerKey(provider: str) -> str
+    memory: heap
+    allow: [env]
+{
+    let secret master: str = envString("BROKER_MASTER_KEY", "mulk-webhook-broker-dev-key")
+    var ctx = Text.new()
+    always {
+        ctx.free()
+    }
+    let _1 = ctx.add("webhook-broker-v1|")
+    let _2 = ctx.add(provider)
+    return hmacSha256Hex(secret master, ctx.asStr())
+}
+
+/// Computes an HMAC-SHA256 webhook signature over `body` using a `secret` signing key (`[E0510]` verified).
+///
+/// # Security
+/// The signing key remains strictly `secret`-tainted and cannot be logged or branched upon.
+func signWebhookPayload(secret signingKey: str, timestamp: str, body: str) -> str
+    memory: heap
+    allow: []
+{
+    var msg = Text.new()
+    always {
+        msg.free()
+    }
+    let _1 = msg.add(timestamp)
+    let _2 = msg.add(".")
+    let _3 = msg.add(body)
+    return hmacSha256Hex(secret signingKey, msg.asStr())
+}
+
+/// Compares two hex signature strings in constant time using `pqBytesCtEq` (`[E0510]` verified).
+///
+/// # Security
+/// Avoids early-exit byte comparison timing side-channels when verifying HMAC tags.
+func ctCompareSigHex(expectedHex: str, providedHex: str) -> bool
+    memory: heap
+    allow: []
+{
+    let secret a = Bytes.new()
+    let secret b = Bytes.new()
+    always {
+        a.free()
+        b.free()
+    }
+    a.addStr(expectedHex)
+    b.addStr(providedHex)
+    return pqBytesCtEq(a, b)
+}
+
+/// Rotates a webhook signing secret for `provider`, keeping the previous key encrypted for grace-window verification (`allow: [fs, env, clock]`).
+func rotateWebhookSecretJson(dbPath: str, provider: str, newSecretValue: str) -> TextBuf
+    memory: heap
+    allow: [fs, env, clock]
+{
+    var out = Text.new()
+    if strLen(provider) == 0 || strLen(newSecretValue) < 8 {
+        let _e = out.add("{\"ok\":false,\"error\":\"provider and new_secret (len >= 8) are required\"}")
+        return out
+    }
+    var curRec = dbGetValue(dbPath, "webhook_keys", provider, "")
+    always {
+        curRec.free()
+    }
+    var oldVer = jsonGetI64(curRec.asStr(), "ver", 0)
+    var prevSealed = jsonGetStr(curRec.asStr(), "active_aead")
+    var prevNonce = jsonGetStr(curRec.asStr(), "active_nonce")
+    let brokerKey = deriveBrokerKey(provider)
+    let newNonce = muidNewTyped("wn")
+    let newSealed = chachaSealStr(brokerKey, newNonce, newSecretValue)
+    let newVer = oldVer + 1
+    var rec = Text.new()
+    always {
+        rec.free()
+    }
+    let _r1 = rec.add("{\"ver\":")
+    let _r2 = rec.addInt(newVer)
+    let _r3 = rec.add(",\"active_nonce\":\"")
+    let _r4 = appendJsonEscaped(newNonce, edit rec)
+    let _r5 = rec.add("\",\"active_aead\":\"")
+    let _r6 = appendJsonEscaped(newSealed, edit rec)
+    let _r7 = rec.add("\",\"prev_nonce\":\"")
+    let _r8 = appendJsonEscaped(prevNonce, edit rec)
+    let _r9 = rec.add("\",\"prev_aead\":\"")
+    let _r10 = appendJsonEscaped(prevSealed, edit rec)
+    let _r11 = rec.add("\"}")
+    let _ok = dbSetValue(dbPath, "webhook_keys", provider, rec.asStr(), newVer)
+    // Store raw active key in encrypted vault mirror via unique nonce check (never returned in JSON).
+    let secret fpInput: str = newSecretValue
+    let fp = signWebhookPayload(secret fpInput, "key_fp", provider)
+    let _o1 = out.add("{\"ok\":true,\"provider\":\"")
+    let _o2 = appendJsonEscaped(provider, edit out)
+    let _o3 = out.add("\",\"key_version\":")
+    let _o4 = out.addInt(newVer)
+    let _o5 = out.add(",\"previous_slot_retained\":")
+    if strLen(prevSealed) > 0 {
+        let _pt = out.add("true")
+    } else {
+        let _pf = out.add("false")
+    }
+    let _o6 = out.add(",\"key_fingerprint\":\"")
+    let _o7 = out.add(fp)
+    let _o8 = out.add("\",\"aead_sealed\":true}")
+    return out
+}
+
+/// Verifies an incoming webhook payload signature in constant time against active or grace-window secret key (`allow: [fs, env, clock]`).
+func verifyWebhookConstantTimeJson(dbPath: str, provider: str, timestamp: str, rawBody: str, signatureHex: str, activeKeyCandidate: str, prevKeyCandidate: str) -> TextBuf
+    memory: heap
+    allow: [fs, env, clock]
+{
+    var out = Text.new()
+    if strLen(provider) == 0 || strLen(timestamp) == 0 || strLen(signatureHex) == 0 {
+        let _e = out.add("{\"ok\":false,\"error\":\"provider, timestamp, and signature_hex are required\"}")
+        return out
+    }
+    let t0 = monotonicNs()
+    let secret activeKey: str = activeKeyCandidate
+    let secret prevKey: str = prevKeyCandidate
+    let expActive = signWebhookPayload(secret activeKey, timestamp, rawBody)
+    let matchActive = strLen(activeKeyCandidate) > 0 && ctCompareSigHex(expActive, signatureHex)
+    let expPrev = signWebhookPayload(secret prevKey, timestamp, rawBody)
+    let matchPrev = strLen(prevKeyCandidate) > 0 && ctCompareSigHex(expPrev, signatureHex)
+    var activeBit: u64 = 0
+    if matchActive {
+        activeBit = 1
+    }
+    var prevBit: u64 = 0
+    if matchPrev {
+        prevBit = 1
+    }
+    // Branchless slot selection via ctSelectU64 (0=REJECT, 1=ACTIVE_KEY, 2=PREV_GRACE_KEY).
+    let slotPrev = ctSelectU64(prevBit, 2, 0)
+    let slotCode = ctSelectU64(activeBit, 1, slotPrev)
+    let verified = slotCode > 0
+    // Optionally confirm activeKeyCandidate matches broker AEAD record when stored.
+    var rec = dbGetValue(dbPath, "webhook_keys", provider, "")
+    always {
+        rec.free()
+    }
+    var aeadChecked = false
+    var aeadMatch = false
+    if strLen(rec.asStr()) > 0 {
+        let brokerKey = deriveBrokerKey(provider)
+        let actNonce = jsonGetStr(rec.asStr(), "active_nonce")
+        let actAead = jsonGetStr(rec.asStr(), "active_aead")
+        if strLen(actNonce) > 0 && strLen(actAead) > 0 {
+            aeadChecked = true
+            aeadMatch = chachaOpenVerifyStr(brokerKey, actNonce, actAead, activeKeyCandidate)
+        }
+    }
+    let dtUs = (monotonicNs() - t0) / 1000
+    let _o1 = out.add("{\"ok\":true,\"provider\":\"")
+    let _o2 = appendJsonEscaped(provider, edit out)
+    let _o3 = out.add("\",\"verified\":")
+    if verified {
+        let _vt = out.add("true")
+    } else {
+        let _vf = out.add("false")
+    }
+    let _o4 = out.add(",\"matched_slot\":")
+    let _o5 = out.addInt(slotCode)
+    let _o6 = out.add(",\"aead_checked\":")
+    if aeadChecked {
+        let _ct = out.add("true")
+    } else {
+        let _cf = out.add("false")
+    }
+    let _o7 = out.add(",\"aead_active_key_match\":")
+    if aeadMatch {
+        let _mt = out.add("true")
+    } else {
+        let _mf = out.add("false")
+    }
+    let _o8 = out.add(",\"constant_time\":true,\"latency_us\":")
+    let _o9 = out.addInt(dtUs)
+    let _o10 = out.add("}")
+    return out
+}

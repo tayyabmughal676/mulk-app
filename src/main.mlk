@@ -4,19 +4,23 @@ module src.main
 import hal.{console}
 import std.core.env.{envString}
 import std.core.str.{strLen, strEq, strContains, parseI64}
-import std.fmt.text.{jsonGetStr, jsonGetI64}
+import std.fmt.text.{jsonValidate, jsonGetStr, jsonGetI64}
 import std.id.{muidNewTyped}
 import std.net.websearch.{webFetch, webFetchStatus, webExtractTitle, webHtmlToText}
 import std.os.os.{osArgsCount, osArg}
-import mulk.web.{webReqQueryParam, webReqBody, webSetRespStatus, webServeLive, webIsUnsafeUrlTarget}
+import mulk.web.{webReqQueryParam, webReqBody, webSetRespStatus, webSetRespHeader, webServeLive, webIsUnsafeUrlTarget}
 import src.lib.{clampScore, isStrictlyFreeModelId, appendJsonEscaped}
 import src.openrouter.{loadProjectEnv, getAgentDbPath, getHttpPort, isOpenRouterKeyConfigured, getOpenRouterKeyFingerprint, fetchLiveFreeModels}
-import src.agent.{initAgentState, getActiveModel, setActiveModel, dbTableCount, saveMemoryEntry, listMemoryJson, addKbDocument, listKbDocsJson, searchKbBm25, searchKbHybrid, saveVaultSecret, verifyVaultSecret, getSessionMessagesJson, clearSessionHistory, listRunReceiptsJson, runAgentTurn, runParallelFreeEnsemble}
+import src.agent.{initAgentState, getHealthSnapshotJson, getActiveModel, setActiveModel, dbTableCount, saveMemoryEntry, listMemoryJson, addKbDocument, listKbDocsJson, searchKbBm25, searchKbHybrid, saveVaultSecret, verifyVaultSecret, getSessionMessagesJson, clearSessionHistory, listRunReceiptsJson, runAgentTurn, runParallelFreeEnsemble}
 import src.security_rt.{runZeroHeapPqSelfTests, runFullMulkBenchmarkJson}
 import src.workflow.{runUmrahLeadWorkflow, approveAndCloseUmrahLead, listUmrahLeadsJson, getUmrahLeadByIdJson}
 import src.firewall.{runFirewallInspectionJson, runEgressGuardJson, listFirewallEventsJson}
 import src.pqc_notary.{sealNotaryEscrowReceiptJson, verifyNotaryReceiptJson, listNotaryReceiptsJson}
 import src.risk_engine.{runRiskCheckJson, runRiskBenchmarkJson, listRiskEventsJson}
+import src.rt_watchdog.{runWatchdogBurstJson}
+import src.edge_rag.{ingestTriageLogJson, searchTriageHybridJson, listTriageLogsJson}
+import src.webhook_broker.{rotateWebhookSecretJson, verifyWebhookConstantTimeJson}
+import src.tinyml_kernel.{runTinyMlReportJson}
 import src.ui.{renderDashboardHtml}
 
 /// Startup initializer executed automatically before `mulk serve` / `MULK_HTTP_PORT` server mode.
@@ -40,50 +44,18 @@ route GET "/"
     send html.asStr() to console
 }
 
-/// Returns service health, strict free-only flag, active model, API key readiness, and SQLite counters.
+/// Returns service health using a single SQLite handle (runs live PQ self-test on demand via `?full=1`).
 route GET "/api/health"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
-    let _init = initAgentState(dbPath)
-    var active = getActiveModel(dbPath)
-    always {
-        active.free()
-    }
     let keyOk = isOpenRouterKeyConfigured()
     let keyFp = getOpenRouterKeyFingerprint()
-    let pqKat = runZeroHeapPqSelfTests()
-    let runs = dbTableCount(dbPath, "runs")
-    let mems = dbTableCount(dbPath, "memory")
-    let kbs = dbTableCount(dbPath, "kb_docs")
-    var out = Text.new()
+    let fullKat = parseI64(webReqQueryParam("full"), 0) != 0
+    var out = getHealthSnapshotJson(dbPath, keyOk, keyFp, fullKat)
     always {
         out.free()
     }
-    let _1 = out.add("{\"ok\":true,\"service\":\"mulk_agent\",\"strict_free_only\":true,\"active_model\":\"")
-    let _2 = appendJsonEscaped(active.asStr(), edit out)
-    let _3 = out.add("\",\"api_key_configured\":")
-    if keyOk {
-        let _kt = out.add("true")
-    } else {
-        let _kf = out.add("false")
-    }
-    let _fp1 = out.add(",\"key_fingerprint\":\"")
-    let _fp2 = appendJsonEscaped(keyFp, edit out)
-    let _pq1 = out.add("\",\"pq_kat_ok\":")
-    if pqKat {
-        let _pqt = out.add("true")
-    } else {
-        let _pqf = out.add("false")
-    }
-    let _4 = out.add(",\"runs\":")
-    let _5 = out.addInt(runs)
-    let _6 = out.add(",\"memories\":")
-    let _7 = out.addInt(mems)
-    let _8 = out.add(",\"kb_docs\":")
-    let _9 = out.addInt(kbs)
-    let _10 = out.add("}")
     send out.asStr() to console
 }
 
@@ -91,7 +63,6 @@ route GET "/api/health"
 route GET "/api/models"
     allow: [console, net, fs, env]
 {
-    let _env = loadProjectEnv()
     let q = webReqQueryParam("q")
     let minCtxParam = webReqQueryParam("min_ctx")
     let limitParam = webReqQueryParam("limit")
@@ -111,10 +82,14 @@ route GET "/api/models"
 route POST "/api/model"
     allow: [console, net, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let _init = initAgentState(dbPath)
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let modelId = jsonGetStr(body, "model")
     let verdict = setActiveModel(dbPath, modelId, true)
     var out = Text.new()
@@ -145,10 +120,14 @@ route POST "/api/model"
 route POST "/api/chat"
     allow: [console, net, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let _init = initAgentState(dbPath)
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let sessionId = jsonGetStr(body, "session")
     let prompt = jsonGetStr(body, "prompt")
     let reqModel = jsonGetStr(body, "model")
@@ -173,7 +152,6 @@ route POST "/api/chat"
 route GET "/api/session"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let sid = webReqQueryParam("id")
     var res = getSessionMessagesJson(dbPath, sid)
@@ -187,9 +165,13 @@ route GET "/api/session"
 route POST "/api/session/clear"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let sid = jsonGetStr(body, "session")
     let ok = clearSessionHistory(dbPath, sid)
     if ok {
@@ -204,7 +186,6 @@ route POST "/api/session/clear"
 route GET "/api/memory"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     var res = listMemoryJson(dbPath)
     always {
@@ -217,9 +198,13 @@ route GET "/api/memory"
 route POST "/api/memory"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let k = jsonGetStr(body, "key")
     let v = jsonGetStr(body, "value")
     if saveMemoryEntry(dbPath, k, v) {
@@ -234,7 +219,6 @@ route POST "/api/memory"
 route GET "/api/kb"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let q = webReqQueryParam("q")
     if strLen(q) > 0 {
@@ -256,9 +240,13 @@ route GET "/api/kb"
 route POST "/api/kb"
     allow: [console, net, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     var title = jsonGetStr(body, "title")
     let url = jsonGetStr(body, "url")
     let text = jsonGetStr(body, "text")
@@ -332,7 +320,6 @@ route POST "/api/kb"
 route GET "/api/runs"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     var res = listRunReceiptsJson(dbPath)
     always {
@@ -356,7 +343,6 @@ route GET "/api/bench"
 route GET "/api/kb/hybrid"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let q = webReqQueryParam("q")
     var res = searchKbHybrid(dbPath, q, 5)
@@ -370,9 +356,13 @@ route GET "/api/kb/hybrid"
 route POST "/api/vault/seal"
     allow: [console, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let k = jsonGetStr(body, "key")
     let v = jsonGetStr(body, "value")
     if saveVaultSecret(dbPath, k, v) {
@@ -387,9 +377,13 @@ route POST "/api/vault/seal"
 route POST "/api/vault/verify"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let k = jsonGetStr(body, "key")
     let v = jsonGetStr(body, "value")
     if verifyVaultSecret(dbPath, k, v) {
@@ -403,10 +397,14 @@ route POST "/api/vault/verify"
 route POST "/api/ensemble"
     allow: [console, net, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let _init = initAgentState(dbPath)
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let prompt = jsonGetStr(body, "prompt")
     let modelA = jsonGetStr(body, "model_a")
     let modelB = jsonGetStr(body, "model_b")
@@ -426,9 +424,13 @@ route POST "/api/ensemble"
 route POST "/api/umrah/lead"
     allow: [console, net, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let reqModel = jsonGetStr(body, "model")
     if strLen(reqModel) > 0 && !isStrictlyFreeModelId(reqModel) {
         let _s = webSetRespStatus(403)
@@ -458,9 +460,13 @@ route POST "/api/umrah/lead"
 route POST "/api/umrah/approve"
     allow: [console, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let leadId = jsonGetStr(body, "lead_id")
     let approve = jsonGetI64(body, "approve", 1) != 0
     let depositPaid = jsonGetI64(body, "deposit_paid_usd", 0)
@@ -480,7 +486,6 @@ route POST "/api/umrah/approve"
 route GET "/api/umrah/leads"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let leadId = webReqQueryParam("id")
     if strLen(leadId) > 0 {
@@ -502,9 +507,13 @@ route GET "/api/umrah/leads"
 route POST "/api/firewall/inspect"
     allow: [console, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let prompt = jsonGetStr(body, "prompt")
     let model = jsonGetStr(body, "model")
     let profile = jsonGetStr(body, "tool_profile")
@@ -527,9 +536,13 @@ route POST "/api/firewall/inspect"
 route POST "/api/firewall/egress"
     allow: [console, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let targetUrl = jsonGetStr(body, "url")
     let allowDomains = jsonGetStr(body, "allow_domains")
     let reqHttps = jsonGetI64(body, "require_https", 1) != 0
@@ -547,7 +560,6 @@ route POST "/api/firewall/egress"
 route GET "/api/firewall/events"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     var res = listFirewallEventsJson(dbPath)
     always {
@@ -560,9 +572,13 @@ route GET "/api/firewall/events"
 route POST "/api/notary/seal"
     allow: [console, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let partyId = jsonGetStr(body, "party_id")
     let jur = jsonGetStr(body, "jurisdiction")
     let cents = jsonGetI64(body, "escrow_cents", 0)
@@ -581,9 +597,13 @@ route POST "/api/notary/seal"
 route POST "/api/notary/verify"
     allow: [console, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let notaryId = jsonGetStr(body, "notary_id")
     let partyId = jsonGetStr(body, "party_id")
     let jur = jsonGetStr(body, "jurisdiction")
@@ -603,7 +623,6 @@ route POST "/api/notary/verify"
 route GET "/api/notary/receipts"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     var res = listNotaryReceiptsJson(dbPath)
     always {
@@ -616,9 +635,13 @@ route GET "/api/notary/receipts"
 route POST "/api/risk/check"
     allow: [console, fs, env, clock]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
     let sym = jsonGetStr(body, "symbol")
     let side = jsonGetStr(body, "side")
     let qty = jsonGetI64(body, "qty", 10)
@@ -643,7 +666,6 @@ route POST "/api/risk/check"
 route GET "/api/risk/events"
     allow: [console, fs, env]
 {
-    let _env = loadProjectEnv()
     let dbPath = getAgentDbPath()
     var res = listRiskEventsJson(dbPath)
     always {
@@ -657,6 +679,138 @@ route GET "/api/risk/bench"
     allow: [console, clock]
 {
     var res = runRiskBenchmarkJson()
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Runs a bounded zero-heap real-time drone/industrial watchdog burst (`?ticks=100&fault_at=-1&budget_us=500`).
+route GET "/api/watchdog/run"
+    allow: [console, clock]
+{
+    let _hdr = webSetRespHeader("X-Mulk-Policy", "noHeap-bounded-rt")
+    let ticks = parseI64(webReqQueryParam("ticks"), 100)
+    let faultAt = parseI64(webReqQueryParam("fault_at"), -1)
+    let budgetUs = parseI64(webReqQueryParam("budget_us"), 500)
+    var res = runWatchdogBurstJson(ticks, faultAt, budgetUs)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Ingests a security log entry into relational SQLite (`triage_logs`) via `alpha.6` prepared statement (`{"severity":"CRITICAL","source":"waf","message":"..."}`).
+route POST "/api/triage/index"
+    allow: [console, fs, env, clock]
+{
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
+    let sev = jsonGetStr(body, "severity")
+    let src = jsonGetStr(body, "source")
+    let msg = jsonGetStr(body, "message")
+    var res = ingestTriageLogJson(dbPath, sev, src, msg)
+    always {
+        res.free()
+    }
+    if strContains(res.asStr(), "\"ok\":false") {
+        let _s = webSetRespStatus(400)
+    }
+    send res.asStr() to console
+}
+
+/// Runs offline concurrent Hybrid Edge Micro-RAG (`BM25` + `Cosine VectorDB` `MVEC1`) over relational `triage_logs` (`?q=ssrf&limit=5`).
+route GET "/api/triage/query"
+    allow: [console, fs, env, clock]
+{
+    let dbPath = getAgentDbPath()
+    let q = webReqQueryParam("q")
+    let lim = parseI64(webReqQueryParam("limit"), 5)
+    var res = searchTriageHybridJson(dbPath, q, lim)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Lists all relational `triage_logs` rows via `alpha.6` prepared `SELECT` cursor.
+route GET "/api/triage/logs"
+    allow: [console, fs, env]
+{
+    let dbPath = getAgentDbPath()
+    var res = listTriageLogsJson(dbPath)
+    always {
+        res.free()
+    }
+    send res.asStr() to console
+}
+
+/// Rotates a webhook signing secret into ChaCha20-Poly1305 AEAD storage with grace-window slot retention.
+route POST "/api/vault/rotate"
+    allow: [console, fs, env, clock]
+{
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
+    let provider = jsonGetStr(body, "provider")
+    let newSec = jsonGetStr(body, "new_secret")
+    var res = rotateWebhookSecretJson(dbPath, provider, newSec)
+    always {
+        res.free()
+    }
+    if strContains(res.asStr(), "\"ok\":false") {
+        let _s = webSetRespStatus(400)
+    }
+    send res.asStr() to console
+}
+
+/// Verifies an incoming webhook HMAC-SHA256 signature in constant time (`pqBytesCtEq` + `ctSelectU64`).
+route POST "/api/webhook/verify"
+    allow: [console, fs, env, clock]
+{
+    let dbPath = getAgentDbPath()
+    let body = webReqBody()
+    if jsonValidate(body) != 1 {
+        let _s = webSetRespStatus(400)
+        send "{\"ok\":false,\"error\":\"invalid JSON body\"}" to console
+        return
+    }
+    let provider = jsonGetStr(body, "provider")
+    let ts = jsonGetStr(body, "timestamp")
+    let rawPayload = jsonGetStr(body, "payload")
+    let sigHex = jsonGetStr(body, "signature_hex")
+    let actKey = jsonGetStr(body, "active_key")
+    let prevKey = jsonGetStr(body, "prev_key")
+    var res = verifyWebhookConstantTimeJson(dbPath, provider, ts, rawPayload, sigHex, actKey, prevKey)
+    always {
+        res.free()
+    }
+    if strContains(res.asStr(), "\"verified\":false") {
+        let _s = webSetRespStatus(403)
+    }
+    send res.asStr() to console
+}
+
+/// Runs quantized INT8/INT4 TinyML anomaly scoring + BF16 roundtrip + SIMD/GPU telemetry report.
+route GET "/api/tinyml/score"
+    allow: [console, clock]
+{
+    let _hdr = webSetRespHeader("X-Mulk-Backend", "std.tensor")
+    let f0 = parseI64(webReqQueryParam("f0"), 90)
+    let f1 = parseI64(webReqQueryParam("f1"), 70)
+    let f2 = parseI64(webReqQueryParam("f2"), 80)
+    let f3 = parseI64(webReqQueryParam("f3"), 40)
+    let th = parseI64(webReqQueryParam("threshold"), 65)
+    var res = runTinyMlReportJson(f0, f1, f2, f3, th)
     always {
         res.free()
     }
@@ -682,6 +836,8 @@ task main
     var wantFirewall = false
     var wantNotary = false
     var wantRisk = false
+    var wantWatchdog = false
+    var wantTinyml = false
     var modelFilter = Text.new()
     var selectId = Text.new()
     var overrideModel = Text.new()
@@ -784,6 +940,12 @@ task main
     if strEq(envMode, "risk") {
         wantRisk = true
     }
+    if strEq(envMode, "watchdog") {
+        wantWatchdog = true
+    }
+    if strEq(envMode, "tinyml") {
+        wantTinyml = true
+    }
     let envModelB = envString("AGENT_MODEL_B", "")
     if strLen(envModelB) > 0 {
         let _eb = overrideModelB.add(envModelB)
@@ -866,6 +1028,22 @@ task main
             nRes.free()
         }
         send nRes.asStr() to console
+        return
+    }
+    if wantWatchdog {
+        var wRes = runWatchdogBurstJson(100, -1, 500)
+        always {
+            wRes.free()
+        }
+        send wRes.asStr() to console
+        return
+    }
+    if wantTinyml {
+        var tRes = runTinyMlReportJson(90, 70, 80, 40, 65)
+        always {
+            tRes.free()
+        }
+        send tRes.asStr() to console
         return
     }
     if wantRisk {

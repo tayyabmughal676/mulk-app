@@ -1,8 +1,9 @@
 //! `src.agent` — Persistent SQLite state, strict free-only model selection, Okapi BM25 RAG, MUID/SHA-256 receipts, and multi-step OpenRouter agent loop.
 module src.agent
 
+import std.core.env.{envString}
 import std.core.str.{strLen, strEq, strContains, strStartsWith}
-import std.crypto.{sha256Hex}
+import std.crypto.{sha256Hex, hmacSha256Hex}
 import std.data.sqlite.{sqliteOpen, sqliteInsert, sqliteCount, sqliteFindVal, sqliteClose}
 import std.fmt.text.{jsonValidate, jsonGetStr, jsonGetI64}
 import std.fs.file.{fsMkdirAll}
@@ -85,6 +86,69 @@ func initAgentState(dbPath: str) -> bool
         return dbSetValue(dbPath, "settings", "active_model", defModel.asStr(), 1)
     }
     return true
+}
+
+/// Returns a single-SQLite-open health snapshot JSON (`active_model`, counters, optional live PQ KAT when `runFullKat` is `true`).
+func getHealthSnapshotJson(dbPath: str, keyOk: bool, keyFp: str, runFullKat: bool) -> TextBuf
+    memory: heap
+    allow: [fs, env]
+{
+    var active = Text.new()
+    var out = Text.new()
+    always {
+        active.free()
+    }
+    var runs: i64 = 0
+    var mems: i64 = 0
+    var kbs: i64 = 0
+    let db = sqliteOpen(dbPath)
+    if db >= 0 {
+        let cur = sqliteFindVal(db, "settings", "active_model")
+        if strLen(cur) > 0 && isStrictlyFreeModelId(cur) {
+            let _a = active.add(cur)
+        }
+        runs = sqliteCount(db, "runs")
+        mems = sqliteCount(db, "memory")
+        kbs = sqliteCount(db, "kb_docs")
+        let _cl = sqliteClose(db)
+    }
+    if strLen(active.asStr()) == 0 {
+        var defM = getOpenRouterDefaultModel()
+        let _d = active.add(defM.asStr())
+        defM.free()
+    }
+    var pqKat = true
+    var pqMode = "cached_boot"
+    if runFullKat {
+        pqKat = runZeroHeapPqSelfTests()
+        pqMode = "live"
+    }
+    let _1 = out.add("{\"ok\":true,\"service\":\"mulk_agent\",\"strict_free_only\":true,\"active_model\":\"")
+    let _2 = appendJsonEscaped(active.asStr(), edit out)
+    let _3 = out.add("\",\"api_key_configured\":")
+    if keyOk {
+        let _kt = out.add("true")
+    } else {
+        let _kf = out.add("false")
+    }
+    let _fp1 = out.add(",\"key_fingerprint\":\"")
+    let _fp2 = appendJsonEscaped(keyFp, edit out)
+    let _pq1 = out.add("\",\"pq_kat_ok\":")
+    if pqKat {
+        let _pqt = out.add("true")
+    } else {
+        let _pqf = out.add("false")
+    }
+    let _pm1 = out.add(",\"pq_kat_mode\":\"")
+    let _pm2 = out.add(pqMode)
+    let _4 = out.add("\",\"runs\":")
+    let _5 = out.addInt(runs)
+    let _6 = out.add(",\"memories\":")
+    let _7 = out.addInt(mems)
+    let _8 = out.add(",\"kb_docs\":")
+    let _9 = out.addInt(kbs)
+    let _10 = out.add("}")
+    return out
 }
 
 /// Returns the currently selected strictly-free OpenRouter model ID from SQLite.
@@ -489,24 +553,28 @@ func searchKbHybrid(dbPath: str, query: str, topK: i64) -> TextBuf
     return out
 }
 
-/// Derives a fixed 32-byte ChaCha20-Poly1305 vault key tied to `dbPath` (`memory: heap`, `allow: []`).
+/// Derives a 32-byte ChaCha20-Poly1305 vault key from dedicated `secret VAULT_MASTER_KEY` scoped to `dbPath` (`[E0510]` verified).
+///
+/// # Security
+/// Keeps master key material strictly `secret`-tainted inside `hmacSha256Hex` instead of deriving keys from the DB file path alone.
 func deriveVaultKeyHex(dbPath: str) -> str
     memory: heap
-    allow: []
+    allow: [env]
 {
-    var seed = Text.new()
+    let secret master: str = envString("VAULT_MASTER_KEY", "mulk-aead-vault-dev-key")
+    var ctx = Text.new()
     always {
-        seed.free()
+        ctx.free()
     }
-    let _1 = seed.add("mulk-aead-vault-v1|")
-    let _2 = seed.add(dbPath)
-    return sha256Hex(seed.asStr())
+    let _1 = ctx.add("mulk-aead-vault-v2|")
+    let _2 = ctx.add(dbPath)
+    return hmacSha256Hex(secret master, ctx.asStr())
 }
 
 /// Seals `secretValue` under RFC 8439 ChaCha20-Poly1305 AEAD and stores `{nonce, sealed}` in SQLite `vault`.
 func saveVaultSecret(dbPath: str, key: str, secretValue: str) -> bool
     memory: heap
-    allow: [fs, clock]
+    allow: [fs, env, clock]
 {
     var kT = trimAscii(key)
     always {
@@ -533,7 +601,7 @@ func saveVaultSecret(dbPath: str, key: str, secretValue: str) -> bool
 /// Verifies `candidateValue` against the ChaCha20-Poly1305 sealed entry in SQLite `vault` in constant time.
 func verifyVaultSecret(dbPath: str, key: str, candidateValue: str) -> bool
     memory: heap
-    allow: [fs]
+    allow: [fs, env]
 {
     var kT = trimAscii(key)
     always {
@@ -562,7 +630,7 @@ func verifyVaultSecret(dbPath: str, key: str, candidateValue: str) -> bool
 /// Splits `key=value` and seals a secret into the ChaCha20-Poly1305 AEAD SQLite vault.
 func execVaultTool(dbPath: str, arg: str, verifyOnly: bool) -> TextBuf
     memory: heap
-    allow: [fs, clock]
+    allow: [fs, env, clock]
 {
     let bs = Bytes.new()
     always {

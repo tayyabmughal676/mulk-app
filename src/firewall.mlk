@@ -377,7 +377,7 @@ func finalizeAndLogFirewallVerdict(dbPath: str, kind: str, v: FirewallVerdict, l
     let sha256 = sha256Hex(msg.asStr())
     let sha3 = sha3Digest256Hex(msg.asStr())
     let scitt = webScittReceipt("firewall_verdict", sha256)
-    let secret auditSecret: str = envString("OPENROUTER_API_KEY", "mulk-firewall-audit-key")
+    let secret auditSecret: str = envString("AUDIT_HMAC_KEY", "mulk-firewall-audit-key")
     let tag = computeVerdictHmac(secret auditSecret, msg.asStr())
     var compactRow = Text.new()
     always {
@@ -400,7 +400,6 @@ func finalizeAndLogFirewallVerdict(dbPath: str, kind: str, v: FirewallVerdict, l
     let _r10 = compactRow.add(",\"hmac_prefix\":\"")
     let _r11 = appendJsonEscaped(tag, edit compactRow)
     let _r12 = compactRow.add("\"}")
-    let _init = initAgentState(dbPath)
     var curIdx = dbGetValue(dbPath, "firewall_meta", "events_index", "")
     var nextIdx = appendUniqueIndexKey(curIdx.asStr(), eventId)
     always {

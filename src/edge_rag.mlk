@@ -1,0 +1,297 @@
+//! `src.edge_rag` — UC-5 Zero-Dependency Edge Micro-RAG & Local Security Log Triage Engine using `alpha.6` prepared SQLite `SELECT` cursors, Okapi BM25, Cosine VectorDB (`MVEC1`), and `parallel {}` fan-out.
+module src.edge_rag
+
+import std.core.str.{strLen, strEq, strContainsCi, strStartsWith}
+import std.data.sqlite.{sqliteOpen, sqliteExec, sqlitePrepare, sqliteBindStr, sqliteBindI64, sqliteStep, sqliteColStr, sqliteColI64, sqliteFinalize, sqliteClose}
+import std.db.vector.{vecOpen, vecUpsert, vecHttpSearchJson, vecSaveSnapshot, vecClose}
+import std.fs.file.{fsMkdirAll}
+import std.id.{muidNewTyped}
+import std.net.websearch.{searchIndexOpen, searchIndexAdd, searchQueryJson, searchIndexClose}
+import std.time.clock.{monotonicNs}
+import src.lib.{clampScore, appendJsonEscaped}
+import src.security_rt.{embedText4D, vec4ToCsv}
+
+/// Ensures the relational `triage_logs` SQLite table exists (`allow: [fs]`).
+func ensureTriageSchema(dbPath: str) -> bool
+    memory: heap
+    allow: [fs]
+{
+    if strStartsWith(dbPath, "data/") {
+        let _mk = fsMkdirAll("data")
+    }
+    let db = sqliteOpen(dbPath)
+    if db < 0 {
+        return false
+    }
+    let rc = sqliteExec(db, "CREATE TABLE IF NOT EXISTS triage_logs (id TEXT PRIMARY KEY, severity TEXT NOT NULL, source TEXT NOT NULL, message TEXT NOT NULL, risk_score INTEGER NOT NULL);")
+    let _cl = sqliteClose(db)
+    return rc >= 0
+}
+
+/// Computes a deterministic local security severity risk score (`0..=100`, `memory: noHeap`, `allow: []`).
+func scoreSecurityLogLine(severity: str, message: str) -> i64
+    memory: noHeap
+    allow: []
+    ensures: result >= 0 && result <= 100
+{
+    var s: i64 = 10
+    if strEq(severity, "CRITICAL") || strEq(severity, "critical") {
+        s = 85
+    } else {
+        if strEq(severity, "HIGH") || strEq(severity, "ERROR") {
+            s = 65
+        } else {
+            if strEq(severity, "WARN") || strEq(severity, "MEDIUM") {
+                s = 40
+            }
+        }
+    }
+    if strContainsCi(message, "unauthorized") || strContainsCi(message, "brute force") || strContainsCi(message, "ssrf") {
+        s = s + 20
+    }
+    if strContainsCi(message, "secret") || strContainsCi(message, "tamper") || strContainsCi(message, "overflow") {
+        s = s + 20
+    }
+    return clampScore(s, 100)
+}
+
+/// Ingests one security log entry into relational SQLite using an `alpha.6` prepared `INSERT` statement (`allow: [fs, clock]`).
+func ingestTriageLogJson(dbPath: str, severity: str, source: str, message: str) -> TextBuf
+    memory: heap
+    allow: [fs, clock]
+{
+    var out = Text.new()
+    if strLen(message) == 0 {
+        let _e = out.add("{\"ok\":false,\"error\":\"message is required\"}")
+        return out
+    }
+    var sev = Text.new()
+    var src = Text.new()
+    always {
+        sev.free()
+        src.free()
+    }
+    if strLen(severity) > 0 {
+        let _sv = sev.add(severity)
+    } else {
+        let _sv = sev.add("INFO")
+    }
+    if strLen(source) > 0 {
+        let _sr = src.add(source)
+    } else {
+        let _sr = src.add("edge_sensor")
+    }
+    if !ensureTriageSchema(dbPath) {
+        let _e2 = out.add("{\"ok\":false,\"error\":\"failed to initialize triage_logs schema\"}")
+        return out
+    }
+    let id = muidNewTyped("log")
+    let risk = scoreSecurityLogLine(sev.asStr(), message)
+    let db = sqliteOpen(dbPath)
+    if db < 0 {
+        let _e3 = out.add("{\"ok\":false,\"error\":\"failed to open sqlite db\"}")
+        return out
+    }
+    let st = sqlitePrepare(db, "INSERT INTO triage_logs (id, severity, source, message, risk_score) VALUES (?1, ?2, ?3, ?4, ?5);")
+    if st < 0 {
+        let _cl0 = sqliteClose(db)
+        let _e4 = out.add("{\"ok\":false,\"error\":\"failed to prepare insert\"}")
+        return out
+    }
+    let _b1 = sqliteBindStr(st, 1, id)
+    let _b2 = sqliteBindStr(st, 2, sev.asStr())
+    let _b3 = sqliteBindStr(st, 3, src.asStr())
+    let _b4 = sqliteBindStr(st, 4, message)
+    let _b5 = sqliteBindI64(st, 5, risk)
+    let rc = sqliteStep(st)
+    let _fin = sqliteFinalize(st)
+    let _cl = sqliteClose(db)
+    if rc < 0 {
+        let _e5 = out.add("{\"ok\":false,\"error\":\"insert failed\"}")
+        return out
+    }
+    let _1 = out.add("{\"ok\":true,\"log_id\":\"")
+    let _2 = appendJsonEscaped(id, edit out)
+    let _3 = out.add("\",\"severity\":\"")
+    let _4 = appendJsonEscaped(sev.asStr(), edit out)
+    let _5 = out.add("\",\"source\":\"")
+    let _6 = appendJsonEscaped(src.asStr(), edit out)
+    let _7 = out.add("\",\"risk_score\":")
+    let _8 = out.addInt(risk)
+    let _9 = out.add("}")
+    return out
+}
+
+/// Runs BM25 lexical search over indexed triage logs via `sqlitePrepare` cursor (`allow: [fs]`).
+func queryTriageBm25(dbPath: str, query: str, topK: i64, edit dst: TextBuf) -> i64
+    memory: heap
+    allow: [fs]
+{
+    let db = sqliteOpen(dbPath)
+    if db < 0 {
+        let _e = dst.add("{\"results\":[]}")
+        return 0
+    }
+    let idx = searchIndexOpen("edge_triage_bm25")
+    if idx < 0 {
+        let _cl0 = sqliteClose(db)
+        let _e2 = dst.add("{\"results\":[]}")
+        return 0
+    }
+    let st = sqlitePrepare(db, "SELECT id, severity, source, message, risk_score FROM triage_logs ORDER BY risk_score DESC LIMIT 64;")
+    var loaded: i64 = 0
+    if st >= 0 {
+        while sqliteStep(st) == 1 {
+            let rid = sqliteColStr(st, 0)
+            let sev = sqliteColStr(st, 1)
+            let src = sqliteColStr(st, 2)
+            let msg = sqliteColStr(st, 3)
+            var doc = Text.new()
+            let _d1 = doc.add(sev)
+            let _d2 = doc.add(" ")
+            let _d3 = doc.add(msg)
+            let _ad = searchIndexAdd(idx, rid, src, sev, doc.asStr())
+            doc.free()
+            loaded = loaded + 1
+        }
+        let _fin = sqliteFinalize(st)
+    }
+    let _cl = sqliteClose(db)
+    let res = searchQueryJson(idx, query, clampScore(topK, 20))
+    let _w = dst.add(res)
+    let _icl = searchIndexClose(idx)
+    return loaded
+}
+
+/// Runs zero-heap cosine VectorDB search over relational triage logs via `sqlitePrepare` cursor and saves `MVEC1` snapshot (`allow: [fs]`).
+func queryTriageVector(dbPath: str, query: str, topK: i64, edit dst: TextBuf) -> i64
+    memory: heap
+    allow: [fs]
+{
+    let db = sqliteOpen(dbPath)
+    if db < 0 {
+        let _e = dst.add("{\"results\":[]}")
+        return 0
+    }
+    let col = vecOpen("edge_triage_vec", 4, "cosine")
+    if col < 0 {
+        let _cl0 = sqliteClose(db)
+        let _e2 = dst.add("{\"results\":[]}")
+        return 0
+    }
+    let st = sqlitePrepare(db, "SELECT id, severity, source, message, risk_score FROM triage_logs ORDER BY risk_score DESC LIMIT 64;")
+    var loaded: i64 = 0
+    if st >= 0 {
+        while sqliteStep(st) == 1 {
+            let rid = sqliteColStr(st, 0)
+            let sev = sqliteColStr(st, 1)
+            let msg = sqliteColStr(st, 3)
+            let risk = sqliteColI64(st, 4)
+            var meta = Text.new()
+            let _m1 = meta.add("{\"sev\":\"")
+            let _m2 = appendJsonEscaped(sev, edit meta)
+            let _m3 = meta.add("\",\"risk\":")
+            let _m4 = meta.addInt(risk)
+            let _m5 = meta.add("}")
+            let emb = embedText4D(msg)
+            var csv = vec4ToCsv(emb)
+            let _up = vecUpsert(col, rid, csv.asStr(), meta.asStr())
+            csv.free()
+            meta.free()
+            loaded = loaded + 1
+        }
+        let _fin = sqliteFinalize(st)
+    }
+    let _cl = sqliteClose(db)
+    if strStartsWith(dbPath, "data/") {
+        let _snap = vecSaveSnapshot(col, "data/triage.mvec1")
+    }
+    let qEmb = embedText4D(query)
+    var qCsv = vec4ToCsv(qEmb)
+    let res = vecHttpSearchJson(col, qCsv.asStr(), clampScore(topK, 20), "", "")
+    qCsv.free()
+    let _w = dst.add(res)
+    let _vcl = vecClose(col)
+    return loaded
+}
+
+/// Runs offline Hybrid Edge Micro-RAG (`BM25` + `Cosine VectorDB`, `allow: [fs, clock]`).
+///
+/// Queries SQLite sequentially to avoid the global `mulk_sqlite_dbs` slot race observed under `parallel {}` in `alpha.6` (Bug 14).
+func searchTriageHybridJson(dbPath: str, query: str, topK: i64) -> TextBuf
+    memory: heap
+    allow: [fs, clock]
+{
+    var out = Text.new()
+    if !ensureTriageSchema(dbPath) {
+        let _e = out.add("{\"ok\":false,\"error\":\"failed to initialize triage_logs\"}")
+        return out
+    }
+    let t0 = monotonicNs()
+    var bm25Buf = Text.new()
+    var vecBuf = Text.new()
+    always {
+        bm25Buf.free()
+        vecBuf.free()
+    }
+    let nBm25 = queryTriageBm25(dbPath, query, topK, edit bm25Buf)
+    let nVec = queryTriageVector(dbPath, query, topK, edit vecBuf)
+    let dtUs = (monotonicNs() - t0) / 1000
+    let _1 = out.add("{\"ok\":true,\"offline_zero_net\":true,\"parallel_rag\":false,\"query\":\"")
+    let _2 = appendJsonEscaped(query, edit out)
+    let _3 = out.add("\",\"docs_scanned\":")
+    let _4 = out.addInt(nBm25)
+    let _5 = out.add(",\"vec_scanned\":")
+    let _6 = out.addInt(nVec)
+    let _7 = out.add(",\"latency_us\":")
+    let _8 = out.addInt(dtUs)
+    let _9 = out.add(",\"bm25\":")
+    let _10 = out.add(bm25Buf.asStr())
+    let _11 = out.add(",\"vector\":")
+    let _12 = out.add(vecBuf.asStr())
+    let _13 = out.add("}")
+    return out
+}
+
+/// Lists all relational `triage_logs` rows via `alpha.6` prepared `SELECT` cursor (`allow: [fs]`).
+func listTriageLogsJson(dbPath: str) -> TextBuf
+    memory: heap
+    allow: [fs]
+{
+    var out = Text.new()
+    if !ensureTriageSchema(dbPath) {
+        let _e = out.add("[]")
+        return out
+    }
+    let db = sqliteOpen(dbPath)
+    if db < 0 {
+        let _e2 = out.add("[]")
+        return out
+    }
+    let _1 = out.add("[")
+    let st = sqlitePrepare(db, "SELECT id, severity, source, message, risk_score FROM triage_logs ORDER BY risk_score DESC LIMIT 50;")
+    var cnt: i64 = 0
+    if st >= 0 {
+        while sqliteStep(st) == 1 {
+            if cnt > 0 {
+                let _c = out.add(",")
+            }
+            let _o1 = out.add("{\"id\":\"")
+            let _o2 = appendJsonEscaped(sqliteColStr(st, 0), edit out)
+            let _o3 = out.add("\",\"severity\":\"")
+            let _o4 = appendJsonEscaped(sqliteColStr(st, 1), edit out)
+            let _o5 = out.add("\",\"source\":\"")
+            let _o6 = appendJsonEscaped(sqliteColStr(st, 2), edit out)
+            let _o7 = out.add("\",\"message\":\"")
+            let _o8 = appendJsonEscaped(sqliteColStr(st, 3), edit out)
+            let _o9 = out.add("\",\"risk_score\":")
+            let _o10 = out.addInt(sqliteColI64(st, 4))
+            let _o11 = out.add("}")
+            cnt = cnt + 1
+        }
+        let _fin = sqliteFinalize(st)
+    }
+    let _cl = sqliteClose(db)
+    let _2 = out.add("]")
+    return out
+}

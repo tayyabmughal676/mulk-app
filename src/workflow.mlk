@@ -10,7 +10,7 @@ import mulk.web.{webScittReceipt}
 import src.lib.{FreePolicyVerdict, clampScore, isStrictlyFreeModelId, appendJsonEscaped, appendUniqueIndexKey}
 import src.openrouter.{pickFallbackFreeModel}
 import src.security_rt.{PqAttestation, computeSha3Hex, runZeroHeapPqSelfTests, attestPayloadPostQuantum}
-import src.agent.{dbGetValue, dbSetValue, initAgentState, getActiveModel, searchKbHybrid, saveVaultSecret, verifyVaultSecret, recordRunReceipt, queryFreeModelOnce}
+import src.agent.{dbGetValue, dbSetValue, initAgentState, getActiveModel, saveVaultSecret, verifyVaultSecret, recordRunReceipt, queryFreeModelOnce}
 
 /// Deterministic qualification output for an inbound Umrah travel lead.
 record LeadQualification {
@@ -512,25 +512,24 @@ func runUmrahLeadWorkflow(dbPath: str, customerName: str, depCity: str, tierStr:
     always {
         quoteEdge.free()
     }
-    var kbOut = Text.new()
     var aiOut = Text.new()
     always {
-        kbOut.free()
         aiOut.free()
     }
-    var quote = computeUmrahQuote(reqTier, pax, mkN, mdN, budgetUsd)
-    var visa = evaluateVisaCompliance(passportMonthsValid, strLen(passportRaw), reqTier, depDays)
+    var quote = UmrahQuote { ok: false, tier: reqTier, pilgrims: pax, nightsMakkah: mkN, nightsMadinah: mdN, flightUsd: 0, hotelMakkahUsd: 0, hotelMadinahUsd: 0, visaUsd: 0, transportUsd: 0, groupDiscountUsd: 0, agencyMarginUsd: 0, totalUsd: 0, perPilgrimUsd: 0, depositUsd: 0, withinBudget: false }
+    var visa = VisaCheckResult { eligible: false, passportValid: false, hotelHaramDistMeters: 0, nusukWindowOk: false, warningCount: 0 }
     var pqKat = false
-    // Agent 1 (pricing + cyclic downgrade), Agent 2 (visa + hybrid KB), Agent 3 (PQ KAT self-test) run concurrently.
+    // Agent 1 (pricing + cyclic downgrade), Agent 2 (initial visa check), Agent 3 (PQ KAT self-test) run concurrently.
     parallel {
         quote = resolveQuoteWithCyclicBudgetEdge(reqTier, pax, mkN, mdN, budgetUsd, edit quoteEdge)
         visa = evaluateVisaCompliance(passportMonthsValid, strLen(passportRaw), reqTier, depDays)
-        kbOut = searchKbHybrid(dbPath, "umrah visa makkah madinah", 3)
         pqKat = runZeroHeapPqSelfTests()
     }
     let _qe = edgeLog.add(quoteEdge.asStr())
     let _s2 = edgeLog.add("PARALLEL_CREW->COMPLIANCE_GATE,")
-    visa = evaluateVisaCompliance(passportMonthsValid, strLen(passportRaw), quote.tier, depDays)
+    if quote.tier != reqTier {
+        visa = evaluateVisaCompliance(passportMonthsValid, strLen(passportRaw), quote.tier, depDays)
+    }
     // Agent 4 (AI Closer Copywriter): run strictly-free OpenRouter call with deterministic fallback.
     var aiModelUsed = Text.new()
     var aiPitch = Text.new()
@@ -694,7 +693,7 @@ func runUmrahLeadWorkflow(dbPath: str, customerName: str, depCity: str, tierStr:
 /// Verifies deposit sufficiency, prevents double-closing settled checkpoints, checks passenger passport against the AEAD vault, and mints a FIPS 203/204 Post-Quantum signed contract receipt.
 func approveAndCloseUmrahLead(dbPath: str, leadId: str, approve: bool, depositPaidUsd: i64, verifierPassport: str, approverNote: str) -> TextBuf
     memory: heap
-    allow: [fs, clock]
+    allow: [fs, env, clock]
 {
     var out = Text.new()
     var saved = dbGetValue(dbPath, "umrah_state", leadId, "")
